@@ -1,6 +1,6 @@
 # 小刀画板工具 (Xiaodao Painter)
 
-**中文** | [English](./README.md) | [演示](https://painter.xdz.me)
+**中文** | [English](./README.md) | [演示](https://editor.xiaodaozhi.com)
 
 [![Downloads](https://img.shields.io/npm/d18m/xiaodao-painter)](https://www.npmjs.com/package/xiaodao-painter)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)

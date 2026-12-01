@@ -1,11 +1,11 @@
-import { ref, computed } from 'vue';
+import { ref, computed, watch, onScopeDispose } from 'vue';
 import type { Ref } from 'vue';
 import type { Point, Stroke } from '../types';
 import { useCanvasStore } from '../stores/canvas';
 import { useToolsStore } from '../stores/tools';
 import { hitTestStroke, computeBoundingBox } from '../utils/geometry';
 
-export function useDrawing(whiteboardRef: Ref<HTMLElement | null>) {
+export function useDrawing(whiteboardRef: Ref<HTMLElement | null>, editable: Readonly<Ref<boolean>>) {
   const canvasStore = useCanvasStore();
   const toolsStore = useToolsStore();
 
@@ -49,23 +49,19 @@ export function useDrawing(whiteboardRef: Ref<HTMLElement | null>) {
   function saveCurrentTextEdit() {
     const id = canvasStore.editingTextId;
     if (!id) return;
+    const draft = textContentGetter?.();
+    canvasStore.editingTextId = null;
     const stroke = canvasStore.strokes.find((s) => s.id === id);
     if (!stroke) return;
-
-    const text = textContentGetter?.() ?? null;
-    if (text === null) return; // Can't read from DOM, skip
-
+    const text = draft ?? stroke.text ?? '';
     if (!text.trim()) {
-      // Empty text: remove stroke and pop its creation undo entry
       canvasStore.strokes = canvasStore.strokes.filter((s) => s.id !== id);
-      if (canvasStore.undoStack.length > 0) {
-        canvasStore.undoStack.pop();
-      }
-    } else {
-      // Non-empty text: save to stroke (no undo push - creation is already recorded)
+      if (!stroke.text) canvasStore.undoStack.pop();
+      canvasStore.dataVersion++;
+    } else if (text !== stroke.text) {
       canvasStore.updateStroke(id, { text });
+      canvasStore.dataVersion++;
     }
-    canvasStore.editingTextId = null;
   }
 
   function handlePanMove(event: MouseEvent) {
@@ -84,7 +80,8 @@ export function useDrawing(whiteboardRef: Ref<HTMLElement | null>) {
     window.removeEventListener('mousemove', handlePanMove);
     window.removeEventListener('mouseup', handlePanEnd);
     window.removeEventListener('touchmove', handlePanTouchMove);
-    window.removeEventListener('touchend', handlePanTouchEnd);
+    window.removeEventListener('touchend', handlePanEnd);
+    window.removeEventListener('touchcancel', handlePanEnd);
   }
 
   function applyModifiers(type: string, sx: number, sy: number, cx: number, cy: number) {
@@ -216,12 +213,12 @@ export function useDrawing(whiteboardRef: Ref<HTMLElement | null>) {
 
     // If a text edit is active and user clicks the canvas with a non-text tool,
     // auto-save the current text edit first
-    if (canvasStore.editingTextId && toolsStore.activeTool !== 'text') {
+    if (editable.value && canvasStore.editingTextId && toolsStore.activeTool !== 'text') {
       saveCurrentTextEdit();
     }
 
     // Pan tool
-    if (toolsStore.activeTool === 'pan') {
+    if (!editable.value || toolsStore.activeTool === 'pan') {
       isPanning.value = true;
       panStartScreenX.value = clientX;
       panStartScreenY.value = clientY;
@@ -230,7 +227,8 @@ export function useDrawing(whiteboardRef: Ref<HTMLElement | null>) {
       window.addEventListener('mousemove', handlePanMove);
       window.addEventListener('mouseup', handlePanEnd);
       window.addEventListener('touchmove', handlePanTouchMove, { passive: false });
-      window.addEventListener('touchend', handlePanTouchEnd);
+      window.addEventListener('touchend', handlePanEnd);
+      window.addEventListener('touchcancel', handlePanEnd);
       return;
     }
 
@@ -314,6 +312,7 @@ export function useDrawing(whiteboardRef: Ref<HTMLElement | null>) {
   }
 
   function handlePointerMove(clientX: number, clientY: number) {
+    if (!editable.value) return;
     const pt = pointerDown(clientX, clientY);
 
     // Text tool: hover detection for existing text strokes (skip when editing)
@@ -366,15 +365,6 @@ export function useDrawing(whiteboardRef: Ref<HTMLElement | null>) {
     canvasStore.setPan(panStartPanX.value + dx, panStartPanY.value + dy);
   }
 
-  function handlePanTouchEnd() {
-    if (!isPanning.value) return;
-    isPanning.value = false;
-    window.removeEventListener('mousemove', handlePanMove);
-    window.removeEventListener('mouseup', handlePanEnd);
-    window.removeEventListener('touchmove', handlePanTouchMove);
-    window.removeEventListener('touchend', handlePanTouchEnd);
-  }
-
   function onMouseUp(event: MouseEvent) {
     handlePointerUp(event.clientX, event.clientY);
   }
@@ -386,6 +376,7 @@ export function useDrawing(whiteboardRef: Ref<HTMLElement | null>) {
   }
 
   function handlePointerUp(clientX: number, clientY: number) {
+    if (!editable.value) return;
     // Zoom tool - no action on mouseup
     if (toolsStore.activeTool === 'zoom') return;
 
@@ -487,21 +478,8 @@ export function useDrawing(whiteboardRef: Ref<HTMLElement | null>) {
   }
 
   // Text editing functions
-  function commitTextEdit(strokeId: string, text: string) {
-    const stroke = canvasStore.strokes.find((s) => s.id === strokeId);
-    if (!stroke) return;
-    if (!text.trim()) {
-      // Empty text: remove the stroke (also from undo stack to avoid empty history)
-      canvasStore.strokes = canvasStore.strokes.filter((s) => s.id !== strokeId);
-      // Remove the entry from undo stack that contains this stroke
-      if (canvasStore.undoStack.length > 0) {
-        canvasStore.undoStack.pop();
-      }
-    } else {
-      canvasStore.updateStroke(strokeId, { text });
-    }
-    canvasStore.editingTextId = null;
-    // If the text tool is active, switch to select tool
+  function commitTextEdit() {
+    saveCurrentTextEdit();
     if (toolsStore.activeTool === 'text') {
       toolsStore.setTool('select');
     }
@@ -516,6 +494,7 @@ export function useDrawing(whiteboardRef: Ref<HTMLElement | null>) {
       if (canvasStore.undoStack.length > 0) {
         canvasStore.undoStack.pop();
       }
+      canvasStore.dataVersion++;
     }
     canvasStore.editingTextId = null;
     if (toolsStore.activeTool === 'text') {
@@ -525,6 +504,7 @@ export function useDrawing(whiteboardRef: Ref<HTMLElement | null>) {
 
   // Double-click to edit existing text when text tool is active
   function startEditText(strokeId: string) {
+    if (!editable.value) return;
     // Push undo before editing so undo restores previous text state
     canvasStore.pushUndo();
     canvasStore.editingTextId = strokeId;
@@ -567,6 +547,7 @@ export function useDrawing(whiteboardRef: Ref<HTMLElement | null>) {
   }
 
   function startResize(strokeId: string, handle: string, cursor: string, event: MouseEvent | TouchEvent) {
+    if (!editable.value) return;
     const stroke = canvasStore.strokes.find((s) => s.id === strokeId);
     if (!stroke) return;
 
@@ -714,12 +695,16 @@ export function useDrawing(whiteboardRef: Ref<HTMLElement | null>) {
   }
 
   function finishResize() {
+    stopResize();
+    canvasStore.dataVersion++;
+  }
+
+  function stopResize() {
     isResizing.value = false;
     resizeTargetId.value = null;
     resizeHandle.value = '';
     resizeCursor.value = '';
     resizeOriginal.value = null;
-    canvasStore.dataVersion++;
     window.removeEventListener('mousemove', handleResizeMove);
     window.removeEventListener('mouseup', handleResizeEnd);
     window.removeEventListener('touchmove', handleResizeTouchMove);
@@ -740,7 +725,31 @@ export function useDrawing(whiteboardRef: Ref<HTMLElement | null>) {
     return { x: stroke.x, y: stroke.y, width: stroke.width, height: stroke.height };
   }
 
-  // ---
+  watch(editable, (canEdit) => {
+    handlePanEnd();
+    if (canEdit) return;
+
+    saveCurrentTextEdit();
+    // Moves and resizes already changed the strokes. Publish their last position.
+    if (isResizing.value) finishResize();
+    if (isMoving.value) canvasStore.dataVersion++;
+    isMoving.value = false;
+    moveStartPositions.value.clear();
+    isDrawing.value = false;
+    pencilPoints.value = [];
+    textClickPending.value = false;
+    clearModifiers();
+    canvasStore.isSelecting = false;
+    canvasStore.selectionBox = null;
+    canvasStore.hoveredTextId = null;
+    canvasStore.clearSelection();
+    canvasStore.hideColorPalette();
+  });
+
+  onScopeDispose(() => {
+    handlePanEnd();
+    stopResize();
+  });
 
   return {
     isDrawing,

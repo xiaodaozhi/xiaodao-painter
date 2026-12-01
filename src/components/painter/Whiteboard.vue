@@ -1,6 +1,5 @@
 <script setup lang="ts">
-import { ref, onMounted, onUnmounted, computed, nextTick, watch } from 'vue';
-import type { Ref } from 'vue';
+import { ref, toRef, onMounted, onUnmounted, computed, nextTick, watch } from 'vue';
 import { useCanvasStore } from './stores/canvas';
 import { useToolsStore } from './stores/tools';
 import { useDrawing } from './composables/useDrawing';
@@ -9,13 +8,15 @@ import StrokeRenderer from './StrokeRenderer.vue';
 import SelectionOverlay from './SelectionOverlay.vue';
 import { DEFAULT_FONT_SIZE } from './types';
 
+const props = defineProps<{ editable: boolean }>();
+const editable = toRef(props, 'editable');
 const canvasStore = useCanvasStore();
 const toolsStore = useToolsStore();
 const { t } = useI18n();
 const wrapperRef = ref<HTMLElement | null>(null);
 
 const { isDrawing, previewStroke, onMouseDown, onMouseMove, onMouseUp, onTouchStart, onTouchMove, onTouchEnd, updateModifiers, clearModifiers, isResizing, resizeCursor, startResize, commitTextEdit, cancelTextEdit, startEditText, saveCurrentTextEdit, setTextContentGetter } = useDrawing(
-  wrapperRef as Ref<HTMLElement | null>,
+  wrapperRef, editable,
 );
 
 // Provide a getter so the composable can read text content from the DOM
@@ -23,7 +24,9 @@ setTextContentGetter(() => {
   const id = canvasStore.editingTextId;
   if (!id) return null;
   const el = textEditRefs.value.get(id);
-  return el ? el.innerText : null;
+  if (!el) return null;
+  syncTextSizeFromDOM(id, el);
+  return el.innerText;
 });
 
 // When switching away from text tool, auto-save the current text edit
@@ -34,6 +37,7 @@ watch(() => toolsStore.activeTool, (newTool) => {
 });
 
 const cursorStyle = computed(() => {
+  if (!editable.value) return 'grab';
   if (isResizing.value) return resizeCursor.value;
   if (toolsStore.activeTool === 'pan') return 'grab';
   if (toolsStore.activeTool === 'zoom') return 'zoom-in';
@@ -44,7 +48,7 @@ const cursorStyle = computed(() => {
   return toolsStore.activeTool === 'select' ? 'default' : 'crosshair';
 });
 
-const isZoomActive = computed(() => toolsStore.activeTool === 'zoom');
+const isZoomActive = computed(() => !editable.value || toolsStore.activeTool === 'zoom');
 
 // Text editing refs
 const textEditRefs = ref<Map<string, HTMLDivElement | null>>(new Map());
@@ -66,18 +70,12 @@ const singleSelectedText = computed(() => {
 
 // Text editing keyboard handling
 function handleTextKeydown(e: KeyboardEvent) {
-  if (!canvasStore.editingTextId) return;
+  if (!editable.value || !canvasStore.editingTextId) return;
 
   if (e.key === 'Enter' && !e.shiftKey) {
     e.preventDefault();
     e.stopPropagation();
-    const el = textEditRefs.value.get(canvasStore.editingTextId);
-    const text = el ? el.innerText : '';
-    commitTextEdit(canvasStore.editingTextId, text);
-    // Give time for the DOM to update before trying to focus
-    nextTick(() => {
-      // Auto-select to select tool is handled in commitTextEdit
-    });
+    commitTextEdit();
   } else if (e.key === 'Escape') {
     e.preventDefault();
     e.stopPropagation();
@@ -90,7 +88,7 @@ watch(() => canvasStore.editingTextId, (newId) => {
   if (newId) {
     nextTick(() => {
       const el = textEditRefs.value.get(newId);
-      if (el) {
+      if (editable.value && canvasStore.editingTextId === newId && el) {
         el.focus();
         // Place cursor at end
         const range = document.createRange();
@@ -129,6 +127,7 @@ function zoomOut() {
 }
 
 function handleKeydown(e: KeyboardEvent) {
+  if (!editable.value) return;
   const ctrl = e.ctrlKey || e.metaKey;
 
   // Don't handle global shortcuts while editing text
@@ -175,6 +174,7 @@ const pinchStartDist = ref(0);
 const pinchStartZoom = ref(1);
 const pinchCenterX = ref(0);
 const pinchCenterY = ref(0);
+watch(editable, () => { pinchStartDist.value = 0; });
 
 function getPinchDist(touches: TouchList): number {
   const dx = touches[0]!.clientX - touches[1]!.clientX;
@@ -183,7 +183,7 @@ function getPinchDist(touches: TouchList): number {
 }
 
 function handleTouchStartForPinch(event: TouchEvent) {
-  if (toolsStore.activeTool !== 'zoom') return;
+  if (!isZoomActive.value) return;
   if (event.touches.length === 2) {
     pinchStartDist.value = getPinchDist(event.touches);
     pinchStartZoom.value = canvasStore.zoomLevel;
@@ -193,14 +193,14 @@ function handleTouchStartForPinch(event: TouchEvent) {
 }
 
 function handleTouchMoveForPinch(event: TouchEvent) {
-  if (toolsStore.activeTool !== 'zoom') return;
+  if (!isZoomActive.value) return;
   if (event.touches.length === 2 && pinchStartDist.value > 0) {
     const dist = getPinchDist(event.touches);
     const scale = dist / pinchStartDist.value;
     const newZoom = pinchStartZoom.value * scale;
-    const wrapper = wrapperRef.value;
-    if (wrapper) {
-      const rect = wrapper.getBoundingClientRect();
+    const viewport = wrapperRef.value?.parentElement;
+    if (viewport) {
+      const rect = viewport.getBoundingClientRect();
       canvasStore.continuousZoomAt(
         pinchCenterX.value - rect.left,
         pinchCenterY.value - rect.top,
@@ -211,7 +211,6 @@ function handleTouchMoveForPinch(event: TouchEvent) {
 }
 
 function handleTouchEndForPinch(event: TouchEvent) {
-  if (toolsStore.activeTool !== 'zoom') return;
   if (event.touches.length < 2) {
     pinchStartDist.value = 0;
   }
@@ -254,7 +253,9 @@ function setTextEditRef(strokeId: string) {
   return (el: unknown) => {
     if (el) {
       textEditRefs.value.set(strokeId, el as HTMLDivElement);
-      nextTick(() => syncTextSizeFromDOM(strokeId, el as HTMLDivElement));
+      nextTick(() => {
+        if (editable.value) syncTextSizeFromDOM(strokeId, el as HTMLDivElement);
+      });
     } else {
       textEditRefs.value.delete(strokeId);
     }
@@ -264,8 +265,9 @@ function setTextEditRef(strokeId: string) {
 function syncTextSizeFromDOM(strokeId: string, el: HTMLDivElement) {
   const stroke = canvasStore.strokes.find((s) => s.id === strokeId);
   if (!stroke) return;
-  const w = Math.max(el.scrollWidth / canvasStore.zoomLevel, stroke.fontSize ?? DEFAULT_FONT_SIZE);
-  const h = Math.max(el.scrollHeight / canvasStore.zoomLevel, stroke.fontSize ?? DEFAULT_FONT_SIZE);
+  // Layout dimensions are in canvas units before the wrapper's CSS zoom transform.
+  const w = Math.max(el.scrollWidth, stroke.fontSize ?? DEFAULT_FONT_SIZE);
+  const h = Math.max(el.scrollHeight, stroke.fontSize ?? DEFAULT_FONT_SIZE);
   if (stroke.textAutoWidth) {
     if (Math.abs(stroke.width - w) < 0.5 && Math.abs(stroke.height - h) < 0.5) return;
     canvasStore.updateStroke(strokeId, { width: w, height: h });
@@ -284,7 +286,7 @@ onMounted(() => {
 
   centerCanvas();
   centerObserver = new ResizeObserver(() => centerCanvas());
-  const el = wrapperRef.value?.parentElement;
+  const el = wrapperRef.value?.closest('.wb-root');
   if (el) centerObserver.observe(el);
 });
 
@@ -307,6 +309,7 @@ onUnmounted(() => {
     @touchstart.prevent="(e: TouchEvent) => { onTouchStart(e); handleTouchStartForPinch(e); }"
     @touchmove.prevent="(e: TouchEvent) => { onTouchMove(e); handleTouchMoveForPinch(e); }"
     @touchend="(e: TouchEvent) => { onTouchEnd(e); handleTouchEndForPinch(e); }"
+    @touchcancel="handleTouchEndForPinch"
   >
     <div
       ref="wrapperRef"
@@ -422,7 +425,7 @@ onUnmounted(() => {
               <div
                 :ref="setTextEditRef(stroke.id)"
                 xmlns="http://www.w3.org/1999/xhtml"
-                :contenteditable="canvasStore.editingTextId === stroke.id"
+                :contenteditable="editable && canvasStore.editingTextId === stroke.id"
                 :style="{
                   fontSize: (stroke.fontSize ?? 16) + 'px',
                   color: stroke.textColor ?? stroke.strokeColor,
@@ -494,6 +497,7 @@ onUnmounted(() => {
 
     <!-- 画布右上角工具栏 -->
     <div
+      v-if="editable"
       class="canvas-toolbar"
       @mousedown.stop
       @mouseup.stop
@@ -608,14 +612,16 @@ onUnmounted(() => {
     <div
       v-if="isZoomActive || canvasStore.showZoomIndicator"
       class="zoom-control"
-      @touchstart.stop.prevent
+      @mousedown.stop
+      @touchstart.stop
+      @touchmove.stop
     >
       <button
         v-if="isZoomActive"
+        type="button"
         class="zoom-btn"
         :title="t('zoom.zoomOut')"
-        @mousedown.stop.prevent="zoomOut"
-        @touchstart.stop.prevent="zoomOut"
+        @click="zoomOut"
       >
         <svg
           width="16"
@@ -637,10 +643,10 @@ onUnmounted(() => {
       <span class="zoom-percent">{{ canvasStore.getZoomPercent() }}%</span>
       <button
         v-if="isZoomActive"
+        type="button"
         class="zoom-btn"
         :title="t('zoom.zoomIn')"
-        @mousedown.stop.prevent="zoomIn"
-        @touchstart.stop.prevent="zoomIn"
+        @click="zoomIn"
       >
         <svg
           width="16"
@@ -669,7 +675,7 @@ onUnmounted(() => {
 
     <!-- 文本格式化控制器：单选文本框时显示 -->
     <div
-      v-if="singleSelectedText"
+      v-if="editable && singleSelectedText"
       class="text-format-control"
       @touchstart.stop.prevent
     >

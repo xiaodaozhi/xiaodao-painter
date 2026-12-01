@@ -15,11 +15,13 @@ const props = withDefaults(defineProps<{
   theme?: 'light' | 'dark';
   locale?: string;
   modelValue?: PainterData;
+  editable?: boolean;
   width?: string | number;
   height?: string | number;
 }>(), {
   theme: 'light',
   locale: 'zh-CN',
+  editable: true,
   modelValue: () => ({
     strokes: [],
     canvasWidth: DEFAULT_CANVAS_WIDTH,
@@ -57,8 +59,6 @@ const toolsStore = useToolsStore();
 canvasStore.reset();
 toolsStore.reset();
 
-let suppressing = false;
-
 function cloneStrokes(strokes: PainterData['strokes']): PainterData['strokes'] {
   return strokes.map((stroke) => ({
     ...stroke,
@@ -84,54 +84,38 @@ const themeClass = computed(() => {
   return `wb-theme-${props.theme}`;
 });
 
-// Sync canvas size from props -> store
-canvasStore.setCanvasSize(
-  props.modelValue.canvasWidth ?? DEFAULT_CANVAS_WIDTH,
-  props.modelValue.canvasHeight ?? DEFAULT_CANVAS_HEIGHT,
-);
-if (props.modelValue.canvasBackgroundColor != null) {
-  canvasStore.setCanvasBackgroundColor(props.modelValue.canvasBackgroundColor);
-}
-
 watch(
-  () => props.modelValue.canvasWidth,
-  (w) => { if (w != null) canvasStore.setCanvasSize(w, canvasStore.canvasHeight); },
-);
-
-watch(
-  () => props.modelValue.canvasHeight,
-  (h) => { if (h != null) canvasStore.setCanvasSize(canvasStore.canvasWidth, h); },
+  [
+    () => props.modelValue.canvasWidth,
+    () => props.modelValue.canvasHeight,
+    () => props.modelValue.canvasBackgroundColor,
+  ],
+  ([width, height, background]) => {
+    canvasStore.canvasWidth = width ?? DEFAULT_CANVAS_WIDTH;
+    canvasStore.canvasHeight = height ?? DEFAULT_CANVAS_HEIGHT;
+    canvasStore.canvasBackgroundColor = background ?? 'transparent';
+  },
+  { immediate: true },
 );
 
 // parent -> store (strokes)
 watch(
   () => props.modelValue.strokes,
-  (val) => {
-    if (suppressing) return;
-    canvasStore.syncFromParent(val);
-  },
+  (val) => canvasStore.syncFromParent(val),
   { immediate: true, deep: true },
 );
 
 // store -> parent (emit merged data)
 function emitUpdate() {
-  suppressing = true;
   emit('update:modelValue', {
     strokes: cloneStrokes(canvasStore.strokes),
     canvasWidth: canvasStore.canvasWidth,
     canvasHeight: canvasStore.canvasHeight,
     canvasBackgroundColor: canvasStore.canvasBackgroundColor,
   });
-  setTimeout(() => {
-    suppressing = false;
-  }, 0);
 }
 
-// emit on structural changes (strokes count, canvas size) or explicit dataVersion bump
-watch(
-  () => `${canvasStore.strokes.length}|${canvasStore.canvasWidth}|${canvasStore.canvasHeight}|${canvasStore.canvasBackgroundColor}|${canvasStore.dataVersion}`,
-  () => { emitUpdate(); },
-);
+watch(() => canvasStore.dataVersion, emitUpdate);
 </script>
 
 <template>
@@ -140,9 +124,9 @@ watch(
     :class="['wb-root', themeClass]"
     :style="rootStyle"
   >
-    <Toolbar />
-    <Whiteboard />
-    <ColorPalette />
+    <Toolbar v-if="editable" />
+    <Whiteboard :editable="editable" />
+    <ColorPalette v-if="editable" />
   </div>
 </template>
 

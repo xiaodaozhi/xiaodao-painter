@@ -91,6 +91,7 @@ npm run dev
 <template>
   <Painter
     v-model="data"
+    :editable="editable"
     theme="light"
     locale="zh-CN"
   />
@@ -102,6 +103,7 @@ import { Painter } from 'xiaodao-painter'
 import type { PainterData } from 'xiaodao-painter'
 import 'xiaodao-painter/style.css'
 
+const editable = ref(true)
 const data = ref<PainterData>({
   strokes: [],
   canvasWidth: 800,
@@ -113,6 +115,8 @@ watch(data, (val) => {
 }, { deep: true })
 </script>
 ```
+
+将 `editable.value` 设为 `false` 可切换到浏览模式。此时可以拖动画布、使用缩放按钮或双指捏合查看细节。切回 `true` 可继续编辑并使用原有的撤销记录。
 
 ### 指定尺寸与暗色主题
 
@@ -147,6 +151,7 @@ watch(data, (val) => {
 | 属性 | 类型 | 默认值 | 说明 |
 |------|------|---------|------|
 | `modelValue` (v-model) | `PainterData` | `{ strokes: [], canvasWidth: 800, canvasHeight: 600 }` | 双向绑定的绘图数据，支持 `canvasBackgroundColor`。 |
+| `editable` | `boolean` | `true` | 是否允许编辑。浏览模式隐藏编辑控件，继续显示父组件传入的绘图数据。 |
 | `theme` | `'light' \| 'dark'` | `'light'` | 界面主题。 |
 | `locale` | `'zh-CN' \| 'en-US'` | `'zh-CN'` | 界面语言，传入其他值回退到 `zh-CN`。 |
 | `width` | `string \| number` | `'100%'` | 组件宽度（CSS 值或 px 数值）。 |
@@ -248,7 +253,7 @@ import {
 - **自包含**：单个 Vue 3 组件，除 Vue 外零运行时依赖，无需全局注册，无需 CSS 框架。
 - **状态可序列化**：整份绘图是单个普通对象（`PainterData`），便于保存、加载与同步。
 - **基于 SVG 渲染**：每条笔画都是真实 SVG 节点（`<path>`、`<line>`、`<ellipse>`、`<rect>`、`<polygon>`、`foreignObject`），输出与分辨率无关、易主题化、易导出。
-- **可预测的双向绑定**：父组件拥有数据，组件回显并在变更时通过 `v-model` 上报；store 内的 `syncing` 标志与组件内的 `suppressing` 标志共同避免回环。
+- 父组件通过 `v-model` 提供绘图数据，画板在用户修改绘图后回传快照。
 - **轻量交互**：手动处理指针与触摸事件并显式计算坐标变换（不使用 `getScreenCTM`），规避 CSS transform 下 iOS Safari 的不一致行为。
 - **纯函数工具**：命中测试、SVG 转换、i18n 都放在 `utils/` 中作为无框架依赖的纯函数，易于复用与单测。
 - **组合式 API**：业务逻辑抽离到 `composables/`（`useDrawing`、`useI18n`）与轻量 store 层（`canvas.ts`、`tools.ts`），保持单一职责。

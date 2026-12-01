@@ -161,12 +161,7 @@ Derived (computed) selectors: `selectedStrokes`, `selectedStroke`, `selectedStro
 
 ### 4.2 v-model Sync Protocol
 
-`Painter.vue` bridges the parent's `modelValue: PainterData` and the internal store with a dual-flag design:
-
-- **Parent → store:** a deep watcher on `modelValue.strokes` calls `canvasStore.syncFromParent()` (guarded by a `syncing` flag). Canvas width/height background are pushed on change.
-- **Store → parent:** a watcher on `strokes.length | canvasWidth | canvasHeight | canvasBackgroundColor | dataVersion` triggers `emit('update:modelValue', …)` with a cloned snapshot. A `suppressing` flag in the component prevents the emitted value from re-entering `syncFromParent`.
-
-The combination of `syncing` (store) + `suppressing` (component) is what keeps two-way binding stable without infinite watches.
+`Painter.vue` watches the parent's strokes, canvas dimensions, and background in both modes. It deep-clones incoming strokes through `syncFromParent()`. Local drawing edits increment `dataVersion`, triggering an `update:modelValue` event with a snapshot.
 
 ---
 
@@ -233,6 +228,8 @@ Pure, Vue-free helpers in `utils/geometry.ts` and `utils/svg.ts`:
 ---
 
 ## 8. Interaction Model
+
+`editable` defaults to `true`. Switching to browse mode saves active text and the current position or size of dragged strokes, discards unfinished drawing previews, and clears the selection. Browsing supports dragging the canvas, zoom buttons, and pinch gestures. Switching back restores access to the current tool and undo history.
 
 ### 8.1 Mouse
 
@@ -336,7 +333,7 @@ Text creation is special: an empty text stroke pushes an undo entry on creation;
 1. **Manual coordinate transform.** All screen→canvas conversions use `wrapper.getBoundingClientRect()` + `zoomLevel` division, never `getScreenCTM()`, to stay consistent with iOS Safari behavior under CSS transforms.
 2. **Module-level singleton store.** `canvas.ts`/`tools.ts` are shared module state. `Painter.vue` calls `.reset()` on setup to avoid cross-instance leakage; multi-instance support requires scoping the store per component.
 3. **Integer coordinates.** Pencil points and bounding boxes are rounded at commit time to keep serialized data compact; smoothing (`Q` curves) is applied at render time.
-4. **Dual-flag v-model.** `syncing` (store) + `suppressing` (component) prevents infinite update loops between parent and internal state.
+4. **View state.** Pan, zoom, and mode are independent of `PainterData`. Only drawing edits trigger a model update.
 5. **TypeScript strict.** All function parameters/returns are annotated; `vue-tsc` runs during `build`.
 6. **Cross-platform input.** `onMouseDown/Move/Up` and `onTouchStart/Move/End` are unified through shared `handlePointer*` handlers; modifier keys use `e.ctrlKey || e.metaKey` for macOS compatibility.
 

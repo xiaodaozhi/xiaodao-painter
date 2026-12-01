@@ -161,12 +161,7 @@ export function useCanvasStore(): CanvasStore {
 
 ### 4.2 v-model 同步协议
 
-`Painter.vue` 用双重标志设计在父级的 `modelValue: PainterData` 与内部 store 之间架桥：
-
-- **父 → store：** 对 `modelValue.strokes` 的深度监听调用 `canvasStore.syncFromParent()`（由 `syncing` 标志保护）。画布宽高与背景在变化时推入。
-- **store → 父：** 对 `strokes.length | canvasWidth | canvasHeight | canvasBackgroundColor | dataVersion` 的监听触发 `emit('update:modelValue', …)` 并克隆快照。组件内的 `suppressing` 标志阻止回写值重新进入 `syncFromParent`。
-
-`store 内的 syncing` + `组件内的 suppressing` 这套组合，正是双向绑定保持稳定、不陷入无限监听的关键。
+`Painter.vue` 在两种模式下都监听父组件传入的笔画、画布尺寸和背景。笔画通过 `syncFromParent()` 深拷贝到画板。用户编辑绘图后，`dataVersion` 递增，组件通过 `update:modelValue` 发送快照。
 
 ---
 
@@ -233,6 +228,8 @@ canvasY = (clientY - wrapperRect.top)  / zoomLevel
 ---
 
 ## 8. 交互模型
+
+`editable` 默认为 `true`。切换到浏览模式时，画板保存正在输入的文本和已经拖动到的位置，丢弃尚未落笔的预览并清除选框。浏览时可拖动画布、使用缩放按钮或双指捏合。切回编辑模式后可继续使用原工具和撤销记录。
 
 ### 8.1 鼠标
 
@@ -336,7 +333,7 @@ canvasY = (clientY - wrapperRect.top)  / zoomLevel
 1. **手动坐标变换。** 所有屏幕 → 画布转换都使用 `wrapper.getBoundingClientRect()` + 除以 `zoomLevel`，绝不用 `getScreenCTM()`，以在 iOS Safari 的 CSS transform 下保持一致行为。
 2. **模块级单例 store。** `canvas.ts` / `tools.ts` 是共享的模块状态。`Painter.vue` 在 setup 时调用 `.reset()` 以避免跨实例泄漏；多实例支持需要把 store 按组件作用域化。
 3. **整数坐标。** 铅笔点与包围盒在提交时取整，使序列化数据紧凑；平滑（`Q` 曲线）在渲染时应用。
-4. **双重标志 v-model。** store 内的 `syncing` + 组件内的 `suppressing` 防止父级与内部状态之间的无限更新循环。
+4. **视图状态。** 平移、缩放和模式设置独立于 `PainterData`，只有绘图编辑会触发数据回传。
 5. **TypeScript strict。** 所有函数参数/返回值都有类型标注；`vue-tsc` 在 `build` 期间运行。
 6. **跨平台输入。** `onMouseDown/Move/Up` 与 `onTouchStart/Move/End` 通过共享的 `handlePointer*` 处理器统一；修饰键使用 `e.ctrlKey || e.metaKey` 以兼容 macOS。
 

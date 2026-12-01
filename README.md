@@ -91,6 +91,7 @@ To build a standalone demo page, run `npm run build:demo` and open `dist-demo/in
 <template>
   <Painter
     v-model="data"
+    :editable="editable"
     theme="light"
     locale="zh-CN"
   />
@@ -102,6 +103,7 @@ import { Painter } from 'xiaodao-painter'
 import type { PainterData } from 'xiaodao-painter'
 import 'xiaodao-painter/style.css'
 
+const editable = ref(true)
 const data = ref<PainterData>({
   strokes: [],
   canvasWidth: 800,
@@ -113,6 +115,8 @@ watch(data, (val) => {
 }, { deep: true })
 </script>
 ```
+
+Set `editable.value` to `false` to browse the drawing. Drag to pan, use the zoom buttons, or pinch to inspect details. Set it back to `true` to resume editing with the same undo history.
 
 ### With explicit dimensions and dark theme
 
@@ -147,6 +151,7 @@ watch(data, (val) => {
 | Prop | Type | Default | Description |
 |------|------|---------|-------------|
 | `modelValue` (v-model) | `PainterData` | `{ strokes: [], canvasWidth: 800, canvasHeight: 600 }` | Two-way bound drawing data. Supports `canvasBackgroundColor`. |
+| `editable` | `boolean` | `true` | Enables editing. Browse mode hides editing controls and continues to display drawing data from the parent. |
 | `theme` | `'light' \| 'dark'` | `'light'` | UI theme. |
 | `locale` | `'zh-CN' \| 'en-US'` | `'zh-CN'` | UI language. Any other value falls back to `zh-CN`. |
 | `width` | `string \| number` | `'100%'` | Component width (CSS value or px number). |
@@ -248,7 +253,7 @@ import {
 - **Self-contained**: A single Vue 3 component with zero runtime dependencies beyond Vue; no global registration, no CSS framework.
 - **Serializable state**: The whole drawing is one plain `PainterData` object, so it can be saved, loaded, and synced trivially.
 - **SVG-based rendering**: Every stroke is a real SVG node (`<path>`, `<line>`, `<ellipse>`, `<rect>`, `<polygon>`, `foreignObject`). Output is resolution-independent, easily themeable, and export-friendly.
-- **Predictable two-way binding**: The parent owns the data; the component reflects it and emits changes back through `v-model`. A `syncing` flag in the store plus a `suppressing` flag in the component prevents feedback loops.
+- The parent supplies drawing data through `v-model`. The painter emits a snapshot after the user changes the drawing.
 - **Framework-light interaction**: Pointer + touch are handled manually with an explicit coordinate transform (not `getScreenCTM`), avoiding unreliable behavior under CSS transforms on iOS Safari.
 - **Pure helpers**: Hit-testing, SVG conversion, and i18n live in `utils/` as framework-free functions, easy to reuse or unit-test.
 - **Composition API**: Business logic is extracted into `composables/` (`useDrawing`, `useI18n`) and a small store layer (`canvas.ts`, `tools.ts`), keeping single-responsibility modules.

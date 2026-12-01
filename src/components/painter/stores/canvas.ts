@@ -183,6 +183,7 @@ function clearSelection() {
 function addStroke(stroke: Stroke) {
   pushUndo();
   strokes.value.push(stroke);
+  dataVersion.value++;
 }
 
 function updateStroke(id: string, changes: Partial<Stroke>) {
@@ -203,6 +204,7 @@ function deleteSelectedStrokes() {
   pushUndo();
   strokes.value = strokes.value.filter((s) => !idSet.has(s.id));
   selectedStrokeIds.value = new Set();
+  dataVersion.value++;
 }
 
 const canUndo = computed(() => undoStack.value.length > 0);
@@ -239,6 +241,7 @@ function pasteStrokes() {
     newIds.push(newStroke.id);
   }
   selectStrokes(newIds);
+  dataVersion.value++;
 }
 
 function deepCloneStroke(s: Stroke): Stroke {
@@ -255,6 +258,7 @@ function undo() {
   redoStack.value.push(strokes.value.map((s) => ({ ...s, points: s.points.map((p) => ({ ...p })) })));
   strokes.value = undoStack.value.pop()!;
   selectedStrokeIds.value = new Set();
+  dataVersion.value++;
 }
 
 function redo() {
@@ -262,6 +266,7 @@ function redo() {
   undoStack.value.push(strokes.value.map((s) => ({ ...s, points: s.points.map((p) => ({ ...p })) })));
   strokes.value = redoStack.value.pop()!;
   selectedStrokeIds.value = new Set();
+  dataVersion.value++;
 }
 
 function moveSelectedUp() {
@@ -277,6 +282,7 @@ function moveSelectedUp() {
       ;[strokes.value[idx]!, strokes.value[idx + 1]!] = [strokes.value[idx + 1]!, strokes.value[idx]!];
     }
   }
+  dataVersion.value++;
 }
 
 function moveSelectedDown() {
@@ -292,21 +298,15 @@ function moveSelectedDown() {
       ;[strokes.value[idx]!, strokes.value[idx - 1]!] = [strokes.value[idx - 1]!, strokes.value[idx]!];
     }
   }
+  dataVersion.value++;
 }
 
-let syncing = false;
-
 function syncFromParent(data: Stroke[]) {
-  if (syncing) return;
-  syncing = true;
   strokes.value = Array.isArray(data)
     ? data.map((s) => ({ ...s, points: s.points.map((p) => ({ ...p })) }))
     : [];
   const availableIds = new Set(strokes.value.map((s) => s.id));
   selectedStrokeIds.value = new Set([...selectedStrokeIds.value].filter((id) => availableIds.has(id)));
-  setTimeout(() => {
-    syncing = false;
-  }, 0);
 }
 
 function getStrokeDisplayBounds(stroke: Stroke) {

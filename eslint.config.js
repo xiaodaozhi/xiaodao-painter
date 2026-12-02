@@ -10,6 +10,10 @@ export default [
     ignores: ['dist/**', 'dist-demo/**', 'node_modules/**'],
   },
 
+  {
+    files: ['scripts/**/*.mjs', 'tests/**/*.mjs'],
+    languageOptions: { globals: { ...globals.node, ...globals.browser } },
+  },
   // JS 推荐规则
   js.configs.recommended,
 

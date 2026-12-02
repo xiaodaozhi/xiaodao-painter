@@ -1,6 +1,13 @@
 export type Locale = 'zh-CN' | 'en-US';
 
 const zhCN: Record<string, string> = {
+  'board.label': '画板',
+  'font.smaller': '减小字号',
+  'font.larger': '增大字号',
+  'zoom.fit': '适合窗口',
+  'zoom.reset': '恢复 100% 并居中',
+  'scroll.up': '向上滚动工具',
+  'scroll.down': '向下滚动工具',
   'tool.select': '选择',
   'tool.pencil': '铅笔',
   'tool.line': '直线',
@@ -39,6 +46,13 @@ const zhCN: Record<string, string> = {
 };
 
 const enUS: Record<string, string> = {
+  'board.label': 'Drawing board',
+  'font.smaller': 'Decrease font size',
+  'font.larger': 'Increase font size',
+  'zoom.fit': 'Fit to view',
+  'zoom.reset': 'Reset to 100% and center',
+  'scroll.up': 'Scroll tools up',
+  'scroll.down': 'Scroll tools down',
   'tool.select': 'Select',
   'tool.pencil': 'Pencil',
   'tool.line': 'Line',

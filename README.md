@@ -81,7 +81,7 @@ npm run dev
 
 Navigate to `http://localhost:5173` to see the demo application.
 
-To build a standalone demo page, run `npm run build:demo` and open `dist-demo/index.html`.
+Build with `npm run build:demo` and serve the result over HTTP with `npm run preview`. The files in `dist-demo/` also work under a deployment subdirectory.
 
 ---
 
@@ -152,6 +152,7 @@ Set `editable.value` to `false` to browse the drawing. Drag to pan, use the zoom
 |------|------|---------|-------------|
 | `modelValue` (v-model) | `PainterData` | `{ strokes: [], canvasWidth: 800, canvasHeight: 600 }` | Two-way bound drawing data. Supports `canvasBackgroundColor`. |
 | `editable` | `boolean` | `true` | Enables editing. Browse mode hides editing controls and continues to display drawing data from the parent. |
+| `documentKey` | `string \| number` | — | Document identity. Changing it discards drafts and resets history. |
 | `theme` | `'light' \| 'dark'` | `'light'` | UI theme. |
 | `locale` | `'zh-CN' \| 'en-US'` | `'zh-CN'` | UI language. Any other value falls back to `zh-CN`. |
 | `width` | `string \| number` | `'100%'` | Component width (CSS value or px number). |
@@ -198,7 +199,7 @@ interface Stroke {
 }
 ```
 
-Coordinates are stored in **canvas (SVG user) coordinate space**, independent of zoom and pan. The component normalizes negative-width/height shapes on commit so the stored bounding box is always positive.
+Coordinates are in SVG canvas units. Lines retain signed endpoint deltas. Triangles and stars can retain a signed height for orientation.
 
 ### Type Exports
 
@@ -258,7 +259,9 @@ import {
 - **Pure helpers**: Hit-testing, SVG conversion, and i18n live in `utils/` as framework-free functions, easy to reuse or unit-test.
 - **Composition API**: Business logic is extracted into `composables/` (`useDrawing`, `useI18n`) and a small store layer (`canvas.ts`, `tools.ts`), keeping single-responsibility modules.
 
-> **Single-instance note:** `canvas.ts` and `tools.ts` are module-level reactive singletons. Multiple `<Painter>` components on one page currently share state. To support multiple instances, promote the stores to a `provide`/`inject` scoped store per component.
+Each mounted painter owns its drawing, clipboard, history and tools. Switching to another external model clears the active draft and undo history. Pass `:document-key="documentId"` to identify documents even when reusing the same model. Local v-model acknowledgements preserve history.
+
+Text commits on blur or Enter. Use Shift+Enter for a newline. To save while focus is still in the editor, call `painterRef.value?.commitText()` before reading the model. The pencil stays active between strokes. Shortcuts apply to the focused painter.
 
 ---
 
@@ -304,10 +307,12 @@ UI text is provided for `zh-CN` and `en-US`. Pass `locale` to switch; unknown va
 npm run dev        # Start the Vite dev server (demo page)
 npm run build      # Type-check (vue-tsc) and build the library bundle
 npm run build:demo # Build the standalone demo page into ./dist-demo
-npm run preview    # Preview the library production build
+npm run preview    # Serve the built demo
 npm run lint:check # Run ESLint
 npm run typecheck  # Type-check only
 ```
+
+After both builds, run `npm test` for editor, demo deployment and package-consumer checks. Windows uses Edge by default. On other platforms install a test browser with `npx playwright-core install chromium`. To check the other engines, run `npx playwright-core install firefox webkit`, set the `PAINTER_BROWSER` environment variable to `firefox` or `webkit`, and run `node --test tests/painter.test.mjs`. Run `npm run bench` with the default browser for Chromium timing and memory measurements.
 
 ## Building
 
@@ -317,6 +322,7 @@ The library build uses `vite.config.ts` (lib mode). `npm run build` produces:
 |------|-------------|
 | `dist/xiaodao-painter.es.js` | ES module (for bundlers) |
 | `dist/xiaodao-painter.umd.js` | UMD bundle (for direct `<script>` usage) |
+| `dist/xiaodao-painter.cjs` | CommonJS (`require`) |
 | `dist/xiaodao-painter.css` | Extracted stylesheet |
 | `dist/types/` | TypeScript declaration files |
 

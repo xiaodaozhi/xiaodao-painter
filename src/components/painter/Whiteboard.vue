@@ -1,11 +1,12 @@
 <script setup lang="ts">
-import { ref, toRef, onMounted, onUnmounted, computed, nextTick, watch } from 'vue';
+import { ref, toRef, onMounted, onUnmounted, computed } from 'vue';
 import { useCanvasStore } from './stores/canvas';
 import { useToolsStore } from './stores/tools';
 import { useDrawing } from './composables/useDrawing';
-import { useI18n } from './composables/useI18n';
+import { useI18n, useRootEl } from './composables/useI18n';
 import StrokeRenderer from './StrokeRenderer.vue';
 import SelectionOverlay from './SelectionOverlay.vue';
+import TextStroke from './TextStroke.vue';
 import { DEFAULT_FONT_SIZE } from './types';
 
 const props = defineProps<{ editable: boolean }>();
@@ -13,303 +14,134 @@ const editable = toRef(props, 'editable');
 const canvasStore = useCanvasStore();
 const toolsStore = useToolsStore();
 const { t } = useI18n();
+const root = useRootEl();
 const wrapperRef = ref<HTMLElement | null>(null);
-
-const { isDrawing, previewStroke, onMouseDown, onMouseMove, onMouseUp, onTouchStart, onTouchMove, onTouchEnd, updateModifiers, clearModifiers, isResizing, resizeCursor, startResize, commitTextEdit, cancelTextEdit, startEditText, saveCurrentTextEdit, setTextContentGetter } = useDrawing(
-  wrapperRef, editable,
-);
-
-// Provide a getter so the composable can read text content from the DOM
-setTextContentGetter(() => {
-  const id = canvasStore.editingTextId;
-  if (!id) return null;
-  const el = textEditRefs.value.get(id);
-  if (!el) return null;
-  syncTextSizeFromDOM(id, el);
-  return el.innerText;
-});
-
-// When switching away from text tool, auto-save the current text edit
-watch(() => toolsStore.activeTool, (newTool) => {
-  if (newTool !== 'text') {
-    saveCurrentTextEdit();
-  }
-});
+const drawing = useDrawing(wrapperRef, editable);
+const { previewStroke, displayed, resized, resizeCursor, startResize } = drawing;
+defineExpose({ commitText: drawing.commitText });
 
 const cursorStyle = computed(() => {
-  if (!editable.value) return 'grab';
-  if (isResizing.value) return resizeCursor.value;
-  if (toolsStore.activeTool === 'pan') return 'grab';
+  if (!editable.value || toolsStore.activeTool === 'pan') return 'grab';
+  if (resizeCursor.value) return resizeCursor.value;
   if (toolsStore.activeTool === 'zoom') return 'zoom-in';
-  if (toolsStore.activeTool === 'text') {
-    if (canvasStore.hoveredTextId) return 'pointer';
-    return 'text';
-  }
+  if (toolsStore.activeTool === 'text') return canvasStore.hoveredTextId ? 'pointer' : 'text';
   return toolsStore.activeTool === 'select' ? 'default' : 'crosshair';
 });
-
 const isZoomActive = computed(() => !editable.value || toolsStore.activeTool === 'zoom');
-
-// Text editing refs
-const textEditRefs = ref<Map<string, HTMLDivElement | null>>(new Map());
-
-// Computed bounds for hovered text stroke
 const hoveredTextBounds = computed(() => {
-  const id = canvasStore.hoveredTextId;
-  if (!id) return null;
-  const s = canvasStore.strokes.find((st) => st.id === id);
-  if (!s) return null;
-  return canvasStore.getStrokeDisplayBounds(s);
+  const s = canvasStore.hoveredTextId && canvasStore.strokes.find(st => st.id === canvasStore.hoveredTextId);
+  return s ? canvasStore.getStrokeDisplayBounds(s) : null;
 });
+const singleSelectedText = computed(() => canvasStore.selectedStroke?.type === 'text' ? canvasStore.selectedStroke : null);
 
-// Check if single text stroke is selected
-const singleSelectedText = computed(() => {
-  const sel = canvasStore.selectedStrokes;
-  return sel.length === 1 && sel[0]!.type === 'text' ? sel[0]! : null;
-});
-
-// Text editing keyboard handling
-function handleTextKeydown(e: KeyboardEvent) {
-  if (!editable.value || !canvasStore.editingTextId) return;
-
-  if (e.key === 'Enter' && !e.shiftKey) {
-    e.preventDefault();
-    e.stopPropagation();
-    commitTextEdit();
-  } else if (e.key === 'Escape') {
-    e.preventDefault();
-    e.stopPropagation();
-    cancelTextEdit(canvasStore.editingTextId);
-  }
+function zoomAtCenter(factor: number) {
+  const el = wrapperRef.value?.parentElement;
+  if (el) canvasStore.zoomAt(el.clientWidth / 2, el.clientHeight / 2, factor);
 }
-
-// Watch for editing state changes to focus the editor
-watch(() => canvasStore.editingTextId, (newId) => {
-  if (newId) {
-    nextTick(() => {
-      const el = textEditRefs.value.get(newId);
-      if (editable.value && canvasStore.editingTextId === newId && el) {
-        el.focus();
-        // Place cursor at end
-        const range = document.createRange();
-        range.selectNodeContents(el);
-        range.collapse(false);
-        const sel = window.getSelection();
-        sel?.removeAllRanges();
-        sel?.addRange(range);
-      }
-    });
-  }
-});
-
-function handleTextDblClick(strokeId: string) {
-  // Only respond to double-click when text tool is NOT active
-  // (when text tool IS active, single click creates new text)
-  if (toolsStore.activeTool === 'text' || toolsStore.activeTool === 'select') {
-    startEditText(strokeId);
-  }
+function wheel(e: WheelEvent) {
+  if (!(e.ctrlKey || e.metaKey) || !e.deltaY) return;
+  e.preventDefault();
+  const rect = (e.currentTarget as Element).getBoundingClientRect();
+  canvasStore.zoomAt(e.clientX - rect.left, e.clientY - rect.top, e.deltaY < 0 ? 1.25 : 0.8);
 }
-
-function handleMouseLeave() {
-  canvasStore.hoveredTextId = null;
-}
-
-function zoomIn() {
+function resetView(fit: boolean) {
   const el = wrapperRef.value?.parentElement;
   if (!el) return;
-  canvasStore.zoomAt(el.clientWidth / 2, el.clientHeight / 2, 1.1);
-}
-
-function zoomOut() {
-  const el = wrapperRef.value?.parentElement;
-  if (!el) return;
-  canvasStore.zoomAt(el.clientWidth / 2, el.clientHeight / 2, 0.9);
+  const scale = fit ? Math.min(el.clientWidth / canvasStore.canvasWidth, el.clientHeight / canvasStore.canvasHeight) : 1;
+  canvasStore.continuousZoomAt(0, 0, scale);
+  canvasStore.setPan((el.clientWidth - canvasStore.canvasWidth * canvasStore.zoomLevel) / 2,
+    (el.clientHeight - canvasStore.canvasHeight * canvasStore.zoomLevel) / 2);
 }
 
 function handleKeydown(e: KeyboardEvent) {
-  if (!editable.value) return;
+  const target = e.target;
+  if (!editable.value || e.defaultPrevented || e.isComposing || !(target instanceof Element) ||
+      target.closest('.wb-root') !== root?.value || target.closest('input,textarea,select') || (target instanceof HTMLElement && target.isContentEditable)) return;
+  const key = e.key.toLowerCase();
   const ctrl = e.ctrlKey || e.metaKey;
-
-  // Don't handle global shortcuts while editing text
-  if (canvasStore.editingTextId) return;
-
-  if (isDrawing.value || isResizing.value) {
-    updateModifiers(e);
-  }
-
-  if (e.key === 'Delete' || e.key === 'Backspace') {
-    canvasStore.deleteSelectedStrokes();
-  } else if (e.key === 'Escape') {
-    canvasStore.clearSelection();
-  } else if (ctrl && e.key === 'z' && !e.shiftKey) {
-    e.preventDefault();
-    canvasStore.undo();
-  } else if (ctrl && (e.key === 'y' || (e.shiftKey && e.key === 'z'))) {
-    e.preventDefault();
-    canvasStore.redo();
-  } else if (ctrl && e.key === 'x') {
-    e.preventDefault();
-    canvasStore.cutSelectedStrokes();
-  } else if (ctrl && e.key === 'c') {
-    e.preventDefault();
-    canvasStore.copySelectedStrokes();
-  } else if (ctrl && e.key === 'v') {
-    e.preventDefault();
-    canvasStore.pasteStrokes();
-  }
+  const selected = canvasStore.selectedStrokeIds.size > 0;
+  if (key === 'escape') { drawing.release(); canvasStore.clearSelection(); }
+  else if ((key === 'backspace' || key === 'delete') && selected) canvasStore.deleteSelectedStrokes();
+  else if (ctrl && key === 'z' && !e.shiftKey && canvasStore.canUndo) { drawing.release(); canvasStore.undo(); }
+  else if (ctrl && (key === 'y' || (key === 'z' && e.shiftKey)) && canvasStore.canRedo) { drawing.release(); canvasStore.redo(); }
+  else if (ctrl && key === 'x' && selected) canvasStore.cutSelectedStrokes();
+  else if (ctrl && key === 'c' && selected) canvasStore.copySelectedStrokes();
+  else if (ctrl && key === 'v' && canvasStore.clipboard.length) canvasStore.pasteStrokes();
+  else return;
+  e.preventDefault();
+  e.stopPropagation();
 }
 
-function handleKeyup(e: KeyboardEvent) {
-  if (isDrawing.value || isResizing.value) {
-    updateModifiers(e);
-  }
+function endTextEdit(save: boolean) {
+  if (save) drawing.commitText();
+  else drawing.cancelText();
+  if (toolsStore.activeTool === 'text') toolsStore.setTool('select');
 }
 
-function handleBlur() {
-  clearModifiers();
-}
-
-// 双指缩放状态
-const pinchStartDist = ref(0);
-const pinchStartZoom = ref(1);
-const pinchCenterX = ref(0);
-const pinchCenterY = ref(0);
-watch(editable, () => { pinchStartDist.value = 0; });
-
-function getPinchDist(touches: TouchList): number {
-  const dx = touches[0]!.clientX - touches[1]!.clientX;
-  const dy = touches[0]!.clientY - touches[1]!.clientY;
-  return Math.hypot(dx, dy);
-}
-
-function handleTouchStartForPinch(event: TouchEvent) {
-  if (!isZoomActive.value) return;
-  if (event.touches.length === 2) {
-    pinchStartDist.value = getPinchDist(event.touches);
-    pinchStartZoom.value = canvasStore.zoomLevel;
-    pinchCenterX.value = (event.touches[0]!.clientX + event.touches[1]!.clientX) / 2;
-    pinchCenterY.value = (event.touches[0]!.clientY + event.touches[1]!.clientY) / 2;
-  }
-}
-
-function handleTouchMoveForPinch(event: TouchEvent) {
-  if (!isZoomActive.value) return;
-  if (event.touches.length === 2 && pinchStartDist.value > 0) {
-    const dist = getPinchDist(event.touches);
-    const scale = dist / pinchStartDist.value;
-    const newZoom = pinchStartZoom.value * scale;
-    const viewport = wrapperRef.value?.parentElement;
-    if (viewport) {
-      const rect = viewport.getBoundingClientRect();
-      canvasStore.continuousZoomAt(
-        pinchCenterX.value - rect.left,
-        pinchCenterY.value - rect.top,
-        newZoom,
-      );
-    }
-  }
-}
-
-function handleTouchEndForPinch(event: TouchEvent) {
-  if (event.touches.length < 2) {
-    pinchStartDist.value = 0;
-  }
-}
-
-let centerObserver: ResizeObserver | null = null;
-
-function centerCanvas() {
-  const el = wrapperRef.value?.parentElement;
-  if (!el) return;
-  const cw = canvasStore.canvasWidth * canvasStore.zoomLevel;
-  const ch = canvasStore.canvasHeight * canvasStore.zoomLevel;
-  const cw2 = el.clientWidth;
-  const ch2 = el.clientHeight;
-  if (cw2 > 0 && ch2 > 0) {
-    canvasStore.setPan((cw2 - cw) / 2, (ch2 - ch) / 2);
-  }
-}
-
-// Text formatting functions
 function changeFontSize(delta: number) {
-  const st = singleSelectedText.value;
-  if (!st) return;
-  const currentSize = st.fontSize ?? DEFAULT_FONT_SIZE;
-  const newSize = Math.max(8, Math.min(200, currentSize + delta));
-  canvasStore.pushUndo();
-  canvasStore.updateStroke(st.id, { fontSize: newSize });
-  canvasStore.dataVersion++;
+  const s = singleSelectedText.value;
+  if (!s) return;
+  const fontSize = Math.max(8, Math.min(200, (s.fontSize ?? DEFAULT_FONT_SIZE) + delta));
+  if (fontSize === s.fontSize) return;
+  const el = wrapperRef.value?.querySelector<HTMLElement>(`[data-text-id="${CSS.escape(s.id)}"]`);
+  if (!el) return;
+  el.style.fontSize = el.style.minWidth = el.style.minHeight = fontSize + 'px';
+  canvasStore.updateStroke(s.id, { fontSize, width: s.textAutoWidth ? el.offsetWidth : s.width, height: el.offsetHeight });
 }
-
 function setTextAlign(align: 'left' | 'center' | 'right') {
-  const st = singleSelectedText.value;
-  if (!st) return;
-  canvasStore.pushUndo();
-  canvasStore.updateStroke(st.id, { textAlign: align });
-  canvasStore.dataVersion++;
+  const s = singleSelectedText.value;
+  if (s && (s.textAlign ?? 'left') !== align) canvasStore.updateStroke(s.id, { textAlign: align });
 }
 
-function setTextEditRef(strokeId: string) {
-  return (el: unknown) => {
-    if (el) {
-      textEditRefs.value.set(strokeId, el as HTMLDivElement);
-      nextTick(() => {
-        if (editable.value) syncTextSizeFromDOM(strokeId, el as HTMLDivElement);
-      });
-    } else {
-      textEditRefs.value.delete(strokeId);
+let textObserver: ResizeObserver | undefined;
+function observeText(el: HTMLElement) {
+  textObserver ??= new ResizeObserver(entries => {
+    for (const { target } of entries) {
+      const node = target as HTMLElement;
+      if (node.isConnected) canvasStore.textSizes.set(node.dataset.textId!, { width: node.offsetWidth, height: node.offsetHeight });
     }
-  };
+  });
+  textObserver.observe(el);
 }
-
-function syncTextSizeFromDOM(strokeId: string, el: HTMLDivElement) {
-  const stroke = canvasStore.strokes.find((s) => s.id === strokeId);
-  if (!stroke) return;
-  // Layout dimensions are in canvas units before the wrapper's CSS zoom transform.
-  const w = Math.max(el.scrollWidth, stroke.fontSize ?? DEFAULT_FONT_SIZE);
-  const h = Math.max(el.scrollHeight, stroke.fontSize ?? DEFAULT_FONT_SIZE);
-  if (stroke.textAutoWidth) {
-    if (Math.abs(stroke.width - w) < 0.5 && Math.abs(stroke.height - h) < 0.5) return;
-    canvasStore.updateStroke(strokeId, { width: w, height: h });
-  } else {
-    const clampedW = Math.max(stroke.width, w);
-    if (Math.abs(stroke.width - clampedW) < 0.5 && Math.abs(stroke.height - h) < 0.5) return;
-    canvasStore.updateStroke(strokeId, { width: clampedW, height: h });
-  }
-}
+function unobserveText(el: HTMLElement) { textObserver?.unobserve(el); }
+let viewportObserver: ResizeObserver | undefined;
 
 onMounted(() => {
-  window.addEventListener('keydown', handleKeydown);
-  window.addEventListener('keydown', handleTextKeydown);
-  window.addEventListener('keyup', handleKeyup);
-  window.addEventListener('blur', handleBlur);
-
-  centerCanvas();
-  centerObserver = new ResizeObserver(() => centerCanvas());
-  const el = wrapperRef.value?.closest('.wb-root');
-  if (el) centerObserver.observe(el);
+  root?.value?.addEventListener('keydown', handleKeydown);
+  window.addEventListener('blur', drawing.release);
+  const el = wrapperRef.value!.parentElement!;
+  let width = el.clientWidth, height = el.clientHeight;
+  canvasStore.setPan((width - canvasStore.canvasWidth) / 2, (height - canvasStore.canvasHeight) / 2);
+  viewportObserver = new ResizeObserver(() => {
+    const w = el.clientWidth, h = el.clientHeight;
+    if (!w || !h) return;
+    canvasStore.setPan(canvasStore.panX + (w-width)/2, canvasStore.panY + (h-height)/2);
+    width = w; height = h;
+  });
+  viewportObserver.observe(el);
 });
-
 onUnmounted(() => {
-  window.removeEventListener('keydown', handleKeydown);
-  window.removeEventListener('keydown', handleTextKeydown);
-  window.removeEventListener('keyup', handleKeyup);
-  window.removeEventListener('blur', handleBlur);
-  centerObserver?.disconnect();
+  root?.value?.removeEventListener('keydown', handleKeydown);
+  window.removeEventListener('blur', drawing.release);
+  viewportObserver?.disconnect();
+  textObserver?.disconnect();
 });
 </script>
 
 <template>
   <div
     class="whiteboard"
+    tabindex="0"
+    :aria-label="t('board.label')"
     @contextmenu.prevent
-    @mousedown="onMouseDown"
-    @mousemove="onMouseMove"
-    @mouseup="onMouseUp"
-    @touchstart.prevent="(e: TouchEvent) => { onTouchStart(e); handleTouchStartForPinch(e); }"
-    @touchmove.prevent="(e: TouchEvent) => { onTouchMove(e); handleTouchMoveForPinch(e); }"
-    @touchend="(e: TouchEvent) => { onTouchEnd(e); handleTouchEndForPinch(e); }"
-    @touchcancel="handleTouchEndForPinch"
+    @pointerdown="drawing.down"
+    @pointermove="drawing.move"
+    @pointerup="drawing.up"
+    @pointercancel="drawing.cancelPointer"
+    @lostpointercapture="drawing.cancelPointer"
+    @pointerleave="canvasStore.hoveredTextId = null"
+    @dblclick="drawing.doubleClick"
+    @wheel="wheel"
   >
     <div
       ref="wrapperRef"
@@ -327,69 +159,10 @@ onUnmounted(() => {
         width="100%"
         height="100%"
         :style="{ cursor: cursorStyle }"
-        @mouseleave="handleMouseLeave"
+        :class="{ checker: canvasStore.canvasBackgroundColor === 'transparent' }"
       >
         <!-- 画布背景区域 -->
-        <defs>
-          <pattern
-            id="grid-light"
-            width="16"
-            height="16"
-            patternUnits="userSpaceOnUse"
-          >
-            <rect
-              width="16"
-              height="16"
-              fill="#ffffff"
-            />
-            <rect
-              width="8"
-              height="8"
-              fill="#f0f0f0"
-            />
-            <rect
-              x="8"
-              y="8"
-              width="8"
-              height="8"
-              fill="#f0f0f0"
-            />
-          </pattern>
-          <pattern
-            id="grid-dark"
-            width="16"
-            height="16"
-            patternUnits="userSpaceOnUse"
-          >
-            <rect
-              width="16"
-              height="16"
-              fill="#1e1e30"
-            />
-            <rect
-              width="8"
-              height="8"
-              fill="#2a2a3e"
-            />
-            <rect
-              x="8"
-              y="8"
-              width="8"
-              height="8"
-              fill="#2a2a3e"
-            />
-          </pattern>
-        </defs>
         <rect
-          v-if="canvasStore.canvasBackgroundColor === 'transparent'"
-          x="0"
-          y="0"
-          :width="canvasStore.canvasWidth"
-          :height="canvasStore.canvasHeight"
-          :fill="canvasStore.theme === 'dark' ? 'url(#grid-dark)' : 'url(#grid-light)'"
-        />
-        <rect
-          v-else
           x="0"
           y="0"
           :width="canvasStore.canvasWidth"
@@ -410,44 +183,20 @@ onUnmounted(() => {
 
         <g class="strokes-layer">
           <template
-            v-for="stroke in canvasStore.strokes"
+            v-for="stroke in displayed"
             :key="stroke.id"
           >
             <!-- Text strokes rendered as foreignObject -->
-            <foreignObject
+            <TextStroke
               v-if="stroke.type === 'text'"
-              :x="stroke.x"
-              :y="stroke.y"
-              :width="stroke.textAutoWidth ? 1 : (stroke.width || 1)"
-              :height="1"
-              :style="{ overflow: 'visible', pointerEvents: 'none' }"
-            >
-              <div
-                :ref="setTextEditRef(stroke.id)"
-                xmlns="http://www.w3.org/1999/xhtml"
-                :contenteditable="editable && canvasStore.editingTextId === stroke.id"
-                :style="{
-                  fontSize: (stroke.fontSize ?? 16) + 'px',
-                  color: stroke.textColor ?? stroke.strokeColor,
-                  textAlign: stroke.textAlign ?? 'left',
-                  whiteSpace: stroke.textAutoWidth ? 'nowrap' : 'pre-wrap',
-                  wordBreak: stroke.textAutoWidth ? 'normal' : 'break-word',
-                  padding: '2px 4px',
-                  minHeight: (stroke.fontSize ?? 16) + 'px',
-                  outline: canvasStore.editingTextId === stroke.id ? '2px solid #6366f1' : 'none',
-                  cursor: canvasStore.editingTextId === stroke.id ? 'text' : 'default',
-                  userSelect: canvasStore.editingTextId === stroke.id ? 'text' : 'none',
-                  pointerEvents: canvasStore.editingTextId === stroke.id ? 'auto' : 'none',
-                  background: canvasStore.editingTextId === stroke.id ? 'rgba(255,255,255,0.9)' : 'transparent',
-                  borderRadius: '2px',
-                  display: 'inline-block',
-                  maxWidth: stroke.textAutoWidth ? 'none' : '100%',
-                }"
-                @dblclick.stop="handleTextDblClick(stroke.id)"
-              >{{ stroke.text || '' }}</div>
-            </foreignObject>
+              :stroke="stroke" :editing="editable && canvasStore.editingTextId === stroke.id"
+              :transform="drawing.moveTransform(stroke.id)"
+              :observe="observeText" :unobserve="unobserveText"
+              @commit="drawing.commitText" @finish="endTextEdit(true)" @cancel="endTextEdit(false)"
+            />
             <StrokeRenderer
               v-else
+              :transform="drawing.moveTransform(stroke.id)"
               :stroke="stroke"
               :is-selected="canvasStore.isSelected(stroke.id)"
             />
@@ -463,7 +212,8 @@ onUnmounted(() => {
         <SelectionOverlay
           v-for="s in canvasStore.selectedStrokes"
           :key="'sel-' + s.id"
-          :stroke="s"
+          :stroke="resized?.id === s.id ? resized : s"
+          :transform="drawing.moveTransform(s.id)"
           :start-resize="startResize"
         />
 
@@ -499,14 +249,12 @@ onUnmounted(() => {
     <div
       v-if="editable"
       class="canvas-toolbar"
-      @mousedown.stop
-      @mouseup.stop
+      @pointerdown.stop
+      @pointerup.stop
       @click.stop
-      @touchstart.stop
-      @touchmove.stop
-      @touchend.stop
     >
       <button
+        type="button"
         class="canvas-tb-btn"
         :disabled="!canvasStore.canUndo"
         :title="t('toolbar.undo')"
@@ -527,6 +275,7 @@ onUnmounted(() => {
         </svg>
       </button>
       <button
+        type="button"
         class="canvas-tb-btn"
         :disabled="!canvasStore.canRedo"
         :title="t('toolbar.redo')"
@@ -548,6 +297,7 @@ onUnmounted(() => {
       </button>
       <button
         v-if="canvasStore.selectedStrokeIds.size > 0"
+        type="button"
         class="canvas-tb-btn"
         :title="t('toolbar.bringToFront')"
         @click="canvasStore.moveSelectedUp()"
@@ -567,6 +317,7 @@ onUnmounted(() => {
       </button>
       <button
         v-if="canvasStore.selectedStrokeIds.size > 0"
+        type="button"
         class="canvas-tb-btn"
         :title="t('toolbar.sendToBack')"
         @click="canvasStore.moveSelectedDown()"
@@ -586,6 +337,7 @@ onUnmounted(() => {
       </button>
       <button
         v-if="canvasStore.selectedStrokeIds.size > 0"
+        type="button"
         class="canvas-tb-btn canvas-tb-btn--danger"
         :title="t('toolbar.delete')"
         @click="canvasStore.deleteSelectedStrokes()"
@@ -612,16 +364,14 @@ onUnmounted(() => {
     <div
       v-if="isZoomActive || canvasStore.showZoomIndicator"
       class="zoom-control"
-      @mousedown.stop
-      @touchstart.stop
-      @touchmove.stop
+      @pointerdown.stop
     >
       <button
         v-if="isZoomActive"
         type="button"
         class="zoom-btn"
         :title="t('zoom.zoomOut')"
-        @click="zoomOut"
+        @click="zoomAtCenter(0.8)"
       >
         <svg
           width="16"
@@ -640,13 +390,18 @@ onUnmounted(() => {
           />
         </svg>
       </button>
-      <span class="zoom-percent">{{ canvasStore.getZoomPercent() }}%</span>
+      <button type="button" class="zoom-percent" :title="t('zoom.reset')" @click="resetView(false)">
+        {{ canvasStore.getZoomPercent() }}%
+      </button>
+      <button v-if="isZoomActive" type="button" class="zoom-btn" :title="t('zoom.fit')" @click="resetView(true)">
+        ⛶
+      </button>
       <button
         v-if="isZoomActive"
         type="button"
         class="zoom-btn"
         :title="t('zoom.zoomIn')"
-        @click="zoomIn"
+        @click="zoomAtCenter(1.25)"
       >
         <svg
           width="16"
@@ -677,12 +432,13 @@ onUnmounted(() => {
     <div
       v-if="editable && singleSelectedText"
       class="text-format-control"
-      @touchstart.stop.prevent
+      @pointerdown.stop
     >
       <button
+        type="button"
         class="font-size-btn"
-        @mousedown.stop.prevent="changeFontSize(-1)"
-        @touchstart.stop.prevent="changeFontSize(-1)"
+        :aria-label="t('font.smaller')"
+        @click="changeFontSize(-1)"
       >
         <svg
           width="12"
@@ -703,9 +459,10 @@ onUnmounted(() => {
       </button>
       <span class="font-size-value">{{ singleSelectedText.fontSize ?? DEFAULT_FONT_SIZE }}</span>
       <button
+        type="button"
         class="font-size-btn"
-        @mousedown.stop.prevent="changeFontSize(1)"
-        @touchstart.stop.prevent="changeFontSize(1)"
+        :aria-label="t('font.larger')"
+        @click="changeFontSize(1)"
       >
         <svg
           width="12"
@@ -732,10 +489,10 @@ onUnmounted(() => {
       </button>
       <div class="text-align-separator" />
       <button
+        type="button"
         :class="['text-align-btn', { active: singleSelectedText.textAlign === 'left' || !singleSelectedText.textAlign }]"
         :title="t('textAlign.left')"
-        @mousedown.stop.prevent="setTextAlign('left')"
-        @touchstart.stop.prevent="setTextAlign('left')"
+        @click="setTextAlign('left')"
       >
         <svg
           width="14"
@@ -773,10 +530,10 @@ onUnmounted(() => {
         </svg>
       </button>
       <button
+        type="button"
         :class="['text-align-btn', { active: singleSelectedText.textAlign === 'center' }]"
         :title="t('textAlign.center')"
-        @mousedown.stop.prevent="setTextAlign('center')"
-        @touchstart.stop.prevent="setTextAlign('center')"
+        @click="setTextAlign('center')"
       >
         <svg
           width="14"
@@ -814,10 +571,10 @@ onUnmounted(() => {
         </svg>
       </button>
       <button
+        type="button"
         :class="['text-align-btn', { active: singleSelectedText.textAlign === 'right' }]"
         :title="t('textAlign.right')"
-        @mousedown.stop.prevent="setTextAlign('right')"
-        @touchstart.stop.prevent="setTextAlign('right')"
+        @click="setTextAlign('right')"
       >
         <svg
           width="14"
@@ -859,7 +616,9 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
+.checker { background: repeating-conic-gradient(var(--wb-grid-a) 0 25%, var(--wb-grid-b) 0 50%) 0 0 / 16px 16px; }
 .whiteboard {
+  touch-action: none;
   flex: 1;
   overflow: hidden;
   background: var(--wb-canvas-surround);

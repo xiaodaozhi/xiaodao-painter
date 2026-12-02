@@ -10,7 +10,8 @@ export default defineConfig({
     lib: {
       entry: fileURLToPath(new URL('./src/index.ts', import.meta.url)),
       name: 'XiaodaoPainter',
-      fileName: (format) => `xiaodao-painter.${format}.js`,
+      formats: ['es', 'cjs', 'umd'],
+      fileName: format => format === 'cjs' ? 'xiaodao-painter.cjs' : `xiaodao-painter.${format}.js`,
     },
     rollupOptions: {
       external: ['vue'],

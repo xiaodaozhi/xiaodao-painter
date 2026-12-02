@@ -4,7 +4,7 @@ import { starVertices, triangleVertices } from './geometry';
 export function pencilToPathD(points: Point[]): string {
   if (points.length === 0) return '';
   if (points.length === 1) {
-    return `M ${points[0]!.x} ${points[0]!.y}`;
+    return `M ${points[0]!.x} ${points[0]!.y} l 0 0`;
   }
   if (points.length === 2) {
     return `M ${points[0]!.x} ${points[0]!.y} L ${points[1]!.x} ${points[1]!.y}`;

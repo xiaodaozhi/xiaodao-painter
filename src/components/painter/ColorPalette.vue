@@ -1,20 +1,17 @@
 <script setup lang="ts">
-import { computed } from 'vue';
+import { computed, ref } from 'vue';
+import { usePopover } from './composables/usePopover';
 import { useCanvasStore } from './stores/canvas';
-import { useI18n, useRootEl } from './composables/useI18n';
+import { useI18n } from './composables/useI18n';
 
 const canvasStore = useCanvasStore();
 const { t } = useI18n();
-const rootEl = useRootEl();
-
-const paletteStyle = computed(() => {
-  if (!rootEl?.value) return {};
-  const rect = rootEl.value.getBoundingClientRect();
-  return {
-    left: rect.left + 60 + 'px',
-    bottom: window.innerHeight - rect.bottom + 9 + 'px',
-    position: 'fixed' as const,
-  };
+const panel = ref<HTMLElement | null>(null);
+const { position: paletteStyle, keydown } = usePopover(panel, computed(() => canvasStore.showColorPalette), canvasStore.hideColorPalette, 9);
+const currentColor = computed(() => {
+  if (canvasStore.activeColorSlot === 'textColor') return canvasStore.selectedTextColor ?? canvasStore.textColor;
+  if (canvasStore.activeColorSlot === 'foreground') return canvasStore.selectedStrokeColor ?? canvasStore.foregroundColor;
+  return canvasStore.selectedFillColor ?? canvasStore.backgroundColor;
 });
 
 const presetColors = [
@@ -46,12 +43,12 @@ function onTransparentClick() {
   <Teleport to="body">
     <div
       v-if="canvasStore.showColorPalette"
-      class="overlay"
+      class="overlay" :class="'wb-theme-' + canvasStore.theme"
       @click="canvasStore.hideColorPalette"
     >
       <div
-        class="color-palette"
-        :style="paletteStyle"
+        ref="panel" class="color-palette" role="dialog" aria-modal="true" :aria-label="t('palette.custom')" :style="paletteStyle"
+        @keydown="keydown"
         @click.stop
       >
         <div class="palette-header">
@@ -63,18 +60,14 @@ function onTransparentClick() {
               class="current-swatch"
               :class="{
                 'fill': canvasStore.activeColorSlot === 'background',
-                'current-transparent': canvasStore.activeColorSlot === 'background' && canvasStore.backgroundColor === 'transparent',
+                'current-transparent': canvasStore.activeColorSlot === 'background' && currentColor === 'transparent',
               }"
               :style="{
-                background: canvasStore.activeColorSlot === 'textColor'
-                  ? canvasStore.textColor
-                  : (canvasStore.activeColorSlot === 'foreground'
-                    ? canvasStore.foregroundColor
-                    : (canvasStore.backgroundColor === 'transparent' ? 'none' : canvasStore.backgroundColor)),
+                background: currentColor,
               }"
             >
               <svg
-                v-if="canvasStore.activeColorSlot === 'background' && canvasStore.backgroundColor === 'transparent'"
+                v-if="canvasStore.activeColorSlot === 'background' && currentColor === 'transparent'"
                 width="14"
                 height="14"
                 viewBox="0 0 24 24"
@@ -98,6 +91,7 @@ function onTransparentClick() {
           <button
             v-for="color in presetColors"
             :key="color"
+            type="button"
             class="color-swatch"
             :style="{ background: color }"
             :title="color"
@@ -110,8 +104,9 @@ function onTransparentClick() {
           class="transparent-row"
         >
           <button
+            type="button"
             class="color-swatch transparent-swatch"
-            title="透明（无填充）"
+            :title="t('canvasSize.transparent')"
             @click="onTransparentClick"
           >
             <svg
@@ -137,7 +132,7 @@ function onTransparentClick() {
           <div class="custom-color">
             <input
               type="color"
-              :value="canvasStore.activeColorSlot === 'textColor' ? canvasStore.textColor : (canvasStore.activeColorSlot === 'foreground' ? canvasStore.foregroundColor : (canvasStore.backgroundColor === 'transparent' ? '#ffffff' : canvasStore.backgroundColor))"
+              :value="currentColor === 'transparent' ? '#ffffff' : currentColor" :aria-label="t('palette.custom')"
               class="color-picker"
               @change="onCustomColorChange"
             >
@@ -164,7 +159,11 @@ function onTransparentClick() {
   display: flex;
   flex-direction: column;
   gap: 14px;
-  min-width: 300px;
+  position: fixed;
+  box-sizing: border-box;
+  width: min(334px, calc(100vw - 8px));
+  max-height: calc(100vh - 8px);
+  overflow: auto;
   box-shadow: 0 1px 6px rgba(0, 0, 0, 0.1);
   z-index: 101;
 }
@@ -208,7 +207,7 @@ function onTransparentClick() {
 
 .preset-grid {
   display: grid;
-  grid-template-columns: repeat(8, 1fr);
+  grid-template-columns: repeat(auto-fit, minmax(30px, 1fr));
   gap: 6px;
 }
 
@@ -220,7 +219,7 @@ function onTransparentClick() {
   cursor: pointer;
   padding: 0;
   transition: all var(--wb-transition);
-  outline: none;
+  outline-offset: 2px;
 }
 
 .color-swatch:hover {

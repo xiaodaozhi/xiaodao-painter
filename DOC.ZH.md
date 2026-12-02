@@ -46,8 +46,8 @@ xiaodao-painter/
             ├── types/
             │   └── index.ts            # 全部类型定义 + 导出常量
             ├── stores/
-            │   ├── canvas.ts           # 响应式单例 store：笔画、颜色、平移缩放、撤销重做、剪贴板
-            │   └── tools.ts            # 响应式单例 store：activeTool + setTool()
+            │   ├── canvas.ts           # 实例级 store：笔画、颜色、平移缩放、撤销重做、剪贴板
+            │   └── tools.ts            # 实例级 store：activeTool + setTool()
             ├── composables/
             │   ├── useDrawing.ts       # 指针/触摸引擎：绘制 / 选择 / 缩放 / 平移 / 文本
             │   └── useI18n.ts          # provideLocale / provideRootEl + useI18n()
@@ -57,7 +57,7 @@ xiaodao-painter/
                 └── i18n.ts             # zh-CN / en-US 字典 + t()
 ```
 
-**依赖方向**：`App.vue → Painter.vue → stores/* + composables/* + components/*`；`useDrawing.ts → canvas.store + tools.store + utils/geometry`；`StrokeRenderer.vue → utils/svg`；`Toolbar.vue → canvas.store + tools.store + utils/i18n`。所有 UI 模块共享两个模块级单例 store（`canvas.ts`、`tools.ts`）。
+Painter 向后代组件提供画布与工具状态。绘图组合函数使用这些状态和几何工具，StrokeRenderer 将笔画转换成 SVG。
 
 ---
 
@@ -119,22 +119,14 @@ export const HIT_THRESHOLD = 8;
 
 ## 4. 状态管理
 
-状态保存在两个用 `reactive()` 创建的模块级响应式单例中：
+每个 Painter 在 setup 时创建自己的响应式状态。
 
 | Store | 职责 |
 | --- | --- |
 | `canvas.ts` | `strokes[]`、`selectedStrokeIds`（`Set`）、前景/背景/文本颜色、当前颜色槽、描边宽度、画布尺寸、平移缩放、撤销重做栈、内部剪贴板、文本编辑态、主题、`dataVersion`。 |
 | `tools.ts` | `activeTool` 与 `setTool()`（离开 `select` 时清空选择）。 |
 
-`canvas.ts` 暴露一个 `state` 对象，`useCanvasStore()` 直接返回它：
-
-```ts
-export function useCanvasStore(): CanvasStore {
-  return state;
-}
-```
-
-**限制与含义：** 因为 store 是模块作用域的，应用中所有 `useCanvasStore()` 调用返回的都是同一个对象。当前设计假设页面上只有一个激活的 `<Painter>`（`.reset()` 在 `Painter.vue` 的 setup 中被调用以保证干净初始状态）。在同一页面渲染两个 `<Painter>` 会共享状态。若要支持多实例，应把 store 提升为按组件作用域的 `provide`/`inject` store。
+后代组件通过 `useCanvasStore()` 和 `useToolsStore()` 注入最近画板的状态，同页可同时挂载编辑器和只读预览。
 
 ### 4.1 核心状态
 
@@ -151,7 +143,7 @@ export function useCanvasStore(): CanvasStore {
 | `zoomLevel` | `ref<number>` | 缩放系数；被钳制到 `ZOOM_STEPS` |
 | `editingTextId` / `hoveredTextId` | `ref<string \| null>` | 文本编辑 / 悬停状态 |
 | `isSelecting` / `selectionBox` | `ref` | 框选矩形 |
-| `undoStack` / `redoStack` | `ref<Stroke[][]>` | 快照栈（快照为深拷贝） |
+| `undoStack` / `redoStack` | `shallowRef<PainterData[]>` | 保留最近 100 次编辑，快照复用未变的内部笔画。 |
 | `theme` | `ref<'light' | 'dark'>` | 主题模式 |
 | `dataVersion` | `ref<number>` | 在结构性编辑后自增，触发 `v-model` 上报 |
 
@@ -161,7 +153,7 @@ export function useCanvasStore(): CanvasStore {
 
 ### 4.2 v-model 同步协议
 
-`Painter.vue` 在两种模式下都监听父组件传入的笔画、画布尺寸和背景。笔画通过 `syncFromParent()` 深拷贝到画板。用户编辑绘图后，`dataVersion` 递增，组件通过 `update:modelValue` 发送快照。
+两种模式均支持外部更新，包括原地修改采样点。每次上报的快照独立持有笔画和点。自身回传保留历史，外部换稿、修改或改变 `documentKey` 会清理历史、手势和文本草稿。
 
 ---
 
@@ -206,11 +198,11 @@ canvasY = (clientY - wrapperRect.top)  / zoomLevel
 | `rect` | `<rect>` | 归一化为正宽高。 |
 | `triangle` | `<polygon>` | 顶点来自 `triangleVertices()`。 |
 | `star` | `<polygon>` | 5 角星，来自 `starVertices()`（内缩比 0.382）。 |
-| `text` | `foreignObject` | 改为在 `Whiteboard.vue` 中作为可编辑 `<div>` 渲染。 |
+| `text` | `foreignObject` | 改为在 `TextStroke.vue` 中作为可编辑 `<div>` 渲染。 |
 
 文本笔画是特例：它发出一个包裹 `contenteditable` `<div>` 的 `<foreignObject>`，用户可直接输入。`SelectionOverlay.vue` 负责绘制虚线包围框与缩放手柄：闭合图形 8 个、文本 6 个（无上下手柄）、直线 2 个端点。
 
-渲染是声明式的（由 Vue 驱动），而非手动绘制循环。网格背景、画布边框、笔画图层、预览笔画、选择覆盖层与悬停轮廓，都是绑定到 store 状态的 SVG 节点。缩放与平移直接来自包裹层变换，因此不需要逐帧重绘逻辑。
+Vue 渲染笔画与选框，CSS 绘制棋盘格并变换画布。拖动预览按动画帧合并更新。
 
 ---
 
@@ -246,10 +238,10 @@ canvasY = (clientY - wrapperRect.top)  / zoomLevel
 ### 8.2 触摸
 
 - 单指拖动按当前激活工具绘制 / 选择 / 平移。
-- 双指捏合（仅在缩放工具激活时）经 `continuousZoomAt()` 连续缩放。
-- 双击/双触（非文本工具时）进入已有文本笔画的文本编辑。
+- 在缩放工具或浏览模式下可通过双指围绕手势中心缩放。
+- 使用文本工具轻点已有文字进入编辑，选择工具支持双击编辑。
 
-### 8.3 键盘（全局）
+### 8.3 当前画板的键盘操作
 
 | 按键 | 动作 |
 | --- | --- |
@@ -265,7 +257,7 @@ canvasY = (clientY - wrapperRect.top)  / zoomLevel
 
 - 文本笔画在指针抬起时创建（从指针按下延后）。
 - 编辑使用行内 `contenteditable` `<div>`；在 `Enter`（单行）或失焦时提交，在 `Escape` 时取消。
-- 提交时若文本为空，则移除该笔画并弹出其创建时压入的撤销记录（不留空历史）。
+- 新文本在提交前保留为本地草稿。Escape 放弃草稿，Shift+Enter 保留换行，宿主可在读取模型前调用 `commitText()`。
 - 当选中单条文本笔画时，浮动工具条提供字号 +/- 与左/中/右对齐。
 
 ---
@@ -294,15 +286,14 @@ canvasY = (clientY - wrapperRect.top)  / zoomLevel
 
 ## 11. 响应式适配
 
-`Whiteboard.vue` 在父容器上挂载 `ResizeObserver`。任何尺寸变化（以及挂载时）都会通过 `setPan((cw2 - cw) / 2, (ch2 - ch) / 2)` 把画布重新居中到父容器内部。`width`/`height` props 既可接受字符串（`'100%'`）也可接受数字（像素）；根元素相应伸缩，画布在其中居中。
+画布初次居中，容器变动保留当前可视区域的中心。缩放控件可将画布适配窗口或恢复到 100%。文本共用一个 ResizeObserver 更新显示边界。
 
 ---
 
 ## 12. 撤销 / 重做
 
-撤销重做是 **快照式** 的。`pushUndo()` 把整个 `strokes` 数组（含 `points`）深拷贝压入 `undoStack`，并清空 `redoStack`。变更在应用之前调用 `pushUndo()`（`addStroke`、`updateStroke`、`delete…`、`move…`、`paste…`、颜色/对齐变更）。`undo()` / `redo()` 在栈与工作数组之间交换。`dataVersion` 在结构性编辑后自增，以便 `v-model` 监听上报更新。
+每次实际编辑记录笔画列表、画布尺寸和背景快照，历史在内部复用未变笔画与点。撤销和重做同时恢复画布设置与笔画。拖动预览及未改变内容的选择操作保留已有历史。
 
-文本创建是特例：一条空文本笔画在创建时会压入撤销记录；若用户取消或最终为空，则将该记录弹出，避免记录空历史。
 
 ---
 
@@ -314,7 +305,6 @@ canvasY = (clientY - wrapperRect.top)  / zoomLevel
 
 ### 13.2 状态与文件
 - **持久化**：导出/导入 JSON、PNG 与独立 SVG（可序列化的 `PainterData` 已让这件事很直接）。
-- **多实例**：用按组件作用域的 `provide`/`inject` store 替换模块级单例 store，使多个 `<Painter>` 组件可以共存。
 
 ### 13.3 交互
 - 吸附网格 / 对齐参考线。
@@ -331,17 +321,17 @@ canvasY = (clientY - wrapperRect.top)  / zoomLevel
 ## 14. 开发笔记
 
 1. **手动坐标变换。** 所有屏幕 → 画布转换都使用 `wrapper.getBoundingClientRect()` + 除以 `zoomLevel`，绝不用 `getScreenCTM()`，以在 iOS Safari 的 CSS transform 下保持一致行为。
-2. **模块级单例 store。** `canvas.ts` / `tools.ts` 是共享的模块状态。`Painter.vue` 在 setup 时调用 `.reset()` 以避免跨实例泄漏；多实例支持需要把 store 按组件作用域化。
+2. **实例状态。** 画布、工具、历史与剪贴板均属于当前组件。
 3. **整数坐标。** 铅笔点与包围盒在提交时取整，使序列化数据紧凑；平滑（`Q` 曲线）在渲染时应用。
 4. **视图状态。** 平移、缩放和模式设置独立于 `PainterData`，只有绘图编辑会触发数据回传。
 5. **TypeScript strict。** 所有函数参数/返回值都有类型标注；`vue-tsc` 在 `build` 期间运行。
-6. **跨平台输入。** `onMouseDown/Move/Up` 与 `onTouchStart/Move/End` 通过共享的 `handlePointer*` 处理器统一；修饰键使用 `e.ctrlKey || e.metaKey` 以兼容 macOS。
+6. **输入。** 指针捕获支持在画板外结束拖动，取消事件清理预览。修饰键从指针事件读取。
 
 ---
 
 ## 15. 构建与产物
 
-- `npm run build` 经由 `vite.config.ts`（lib 模式）把库（ESM + UMD + CSS + 类型）构建到 `dist/`。
+- `npm run build` 经由 `vite.config.ts`（lib 模式）把库（ESM + CommonJS + UMD + CSS + 类型）构建到 `dist/`。
 - `npm run build:demo` 经由 `vite.demo.config.ts` 以 `index.html` + `App.vue` 把演示页构建到 `dist-demo/`，可作为静态站点使用。
 - `dist` 与 `dist-demo` 都被 git 忽略，且按同等规则对待。
 

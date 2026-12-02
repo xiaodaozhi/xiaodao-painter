@@ -1,31 +1,20 @@
-import { ref, reactive } from 'vue';
+import { ref, reactive, provide, inject } from 'vue';
 import type { ToolType } from '../types';
-import { useCanvasStore } from './canvas';
+import type { CanvasStore } from './canvas';
 
-const activeTool = ref<ToolType>('select');
+const toolsKey = Symbol('painter-tools');
 
-function setTool(tool: ToolType) {
-  if (activeTool.value === 'select' && tool !== 'select') {
-    const canvasStore = useCanvasStore();
-    if (canvasStore.selectedStrokeIds.size > 0) {
-      canvasStore.clearSelection();
-    }
+export function provideToolsStore(canvas: CanvasStore) {
+  const activeTool = ref<ToolType>('select');
+  function setTool(tool: ToolType) {
+    if (activeTool.value === 'select' && tool !== 'select') canvas.clearSelection();
+    activeTool.value = tool;
   }
-  activeTool.value = tool;
+  const tools = reactive({ activeTool, setTool });
+  provide(toolsKey, tools);
+  return tools;
 }
 
-function reset() {
-  activeTool.value = 'select';
-}
-
-const state = reactive({
-  activeTool,
-  setTool,
-  reset,
-});
-
-export type ToolsStore = typeof state;
-
-export function useToolsStore(): ToolsStore {
-  return state;
+export function useToolsStore() {
+  return inject<ReturnType<typeof provideToolsStore>>(toolsKey)!;
 }

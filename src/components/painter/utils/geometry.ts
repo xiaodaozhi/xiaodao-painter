@@ -75,20 +75,40 @@ export function computeBoundingBox(points: Point[]): { x: number; y: number; wid
   return { x: minX, y: minY, width: maxX - minX, height: maxY - minY };
 }
 
-export function hitTestStroke(p: Point, stroke: Stroke): boolean {
+export type Bounds = { x: number; y: number; width: number; height: number };
+
+const pencilBounds = new WeakMap<Point[], Bounds>();
+
+export function strokeBounds(stroke: Stroke): Bounds {
+  if (stroke.type === 'pencil' && stroke.points.length) {
+    let box = pencilBounds.get(stroke.points);
+    if (!box) {
+      box = computeBoundingBox(stroke.points);
+      pencilBounds.set(stroke.points, box);
+    }
+    return box;
+  }
+  return { x: Math.min(stroke.x, stroke.x + stroke.width), y: Math.min(stroke.y, stroke.y + stroke.height),
+    width: Math.abs(stroke.width), height: Math.abs(stroke.height) };
+}
+
+export function hitTestStroke(p: Point, stroke: Stroke, zoom = 1, box = strokeBounds(stroke)): boolean {
   const { x, y, width, height, type, points, fillColor } = stroke;
   const hasFill = fillColor !== 'none' && fillColor !== 'transparent';
 
+  const tolerance = HIT_THRESHOLD / zoom + stroke.strokeWidth / 2;
+  if (p.x < box.x - tolerance || p.x > box.x + box.width + tolerance ||
+      p.y < box.y - tolerance || p.y > box.y + box.height + tolerance) return false;
   switch (type) {
     case 'pencil': {
-      if (points.length < 2) return false;
+      if (points.length === 1) return Math.hypot(points[0]!.x - p.x, points[0]!.y - p.y) <= tolerance;
       for (let i = 0; i < points.length - 1; i++) {
-        if (pointToSegmentDistance(p, points[i]!, points[i + 1]!) < HIT_THRESHOLD) return true;
+        if (pointToSegmentDistance(p, points[i]!, points[i + 1]!) < tolerance) return true;
       }
       return false;
     }
     case 'line': {
-      return pointToSegmentDistance(p, { x, y }, { x: x + width, y: y + height }) < HIT_THRESHOLD;
+      return pointToSegmentDistance(p, { x, y }, { x: x + width, y: y + height }) < tolerance;
     }
     case 'circle': {
       const cx = x + width / 2;
@@ -96,24 +116,25 @@ export function hitTestStroke(p: Point, stroke: Stroke): boolean {
       const rx = Math.abs(width) / 2;
       const ry = Math.abs(height) / 2;
       if (hasFill && pointInEllipse(p, cx, cy, rx, ry)) return true;
-      return pointInEllipse(p, cx, cy, rx + HIT_THRESHOLD, ry + HIT_THRESHOLD)
-        && !pointInEllipse(p, cx, cy, rx - HIT_THRESHOLD, ry - HIT_THRESHOLD);
+      return pointInEllipse(p, cx, cy, rx + tolerance, ry + tolerance)
+        && !pointInEllipse(p, cx, cy, rx - tolerance, ry - tolerance);
     }
     case 'rect': {
+      const { x, y, width, height } = box;
       if (hasFill) {
         const inside = p.x >= x && p.x <= x + width && p.y >= y && p.y <= y + height;
         if (inside) return true;
       }
-      const expanded = p.x >= x - HIT_THRESHOLD && p.x <= x + width + HIT_THRESHOLD
-        && p.y >= y - HIT_THRESHOLD && p.y <= y + height + HIT_THRESHOLD;
-      const insideEdge = p.x >= x + HIT_THRESHOLD && p.x <= x + width - HIT_THRESHOLD
-        && p.y >= y + HIT_THRESHOLD && p.y <= y + height - HIT_THRESHOLD;
+      const expanded = p.x >= x - tolerance && p.x <= x + width + tolerance
+        && p.y >= y - tolerance && p.y <= y + height + tolerance;
+      const insideEdge = p.x >= x + tolerance && p.x <= x + width - tolerance
+        && p.y >= y + tolerance && p.y <= y + height - tolerance;
       return expanded && !insideEdge;
     }
     case 'triangle': {
       const verts = triangleVertices(x, y, width, height);
-      if (hasFill && pointInPolygon(p, verts)) return true;
-      return pointInPolygon(p, verts);
+      return (hasFill && pointInPolygon(p, verts)) || verts.some((v, i) =>
+        pointToSegmentDistance(p, v, verts[(i + 1) % verts.length]!) <= tolerance);
     }
     case 'star': {
       const cx = x + width / 2;
@@ -122,13 +143,10 @@ export function hitTestStroke(p: Point, stroke: Stroke): boolean {
       const ry = Math.abs(height) / 2;
       const flipY = height >= 0;
       const verts = starVertices(cx, cy, rx, ry, flipY);
-      if (hasFill && pointInPolygon(p, verts)) return true;
-      return pointInPolygon(p, verts);
+      return (hasFill && pointInPolygon(p, verts)) || verts.some((v, i) =>
+        pointToSegmentDistance(p, v, verts[(i + 1) % verts.length]!) <= tolerance);
     }
-    case 'text': {
-      return p.x >= x - HIT_THRESHOLD && p.x <= x + Math.max(width, HIT_THRESHOLD * 4) + HIT_THRESHOLD
-        && p.y >= y - HIT_THRESHOLD && p.y <= y + Math.max(height, HIT_THRESHOLD * 2) + HIT_THRESHOLD;
-    }
+    case 'text': return true;
     default:
       return false;
   }

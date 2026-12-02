@@ -1,0 +1,28 @@
+name: Check
+on:
+  workflow_call:
+  pull_request:
+  push:
+    branches: ['**']
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run lint:check
+      - run: npm run build
+      - run: npm run build:demo
+      - run: npx playwright-core install --with-deps chromium firefox webkit
+      - run: npm test
+      - run: node --test tests/painter.test.mjs
+        env:
+          PAINTER_BROWSER: firefox
+      - run: node --test tests/painter.test.mjs
+        env:
+          PAINTER_BROWSER: webkit

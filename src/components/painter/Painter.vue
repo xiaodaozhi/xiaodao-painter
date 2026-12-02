@@ -1,24 +1,26 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue';
+import { computed, ref, watch, toRaw, nextTick } from 'vue';
 import type { Locale } from './utils/i18n';
 import { provideLocale, provideRootEl } from './composables/useI18n';
-import { useCanvasStore } from './stores/canvas';
-import { useToolsStore } from './stores/tools';
-import type { PainterData } from './types/index';
-import { DEFAULT_CANVAS_WIDTH, DEFAULT_CANVAS_HEIGHT } from './types/index';
+import { provideCanvasStore, cloneStroke } from './stores/canvas';
+import { provideToolsStore } from './stores/tools';
+import type { PainterData } from './types/index.js';
+import { DEFAULT_CANVAS_WIDTH, DEFAULT_CANVAS_HEIGHT } from './types/index.js';
 import Toolbar from './Toolbar.vue';
 import Whiteboard from './Whiteboard.vue';
 import ColorPalette from './ColorPalette.vue';
-import './style.css';
+
 
 const props = withDefaults(defineProps<{
   theme?: 'light' | 'dark';
   locale?: string;
+  documentKey?: string | number;
   modelValue?: PainterData;
   editable?: boolean;
   width?: string | number;
   height?: string | number;
 }>(), {
+  documentKey: undefined,
   theme: 'light',
   locale: 'zh-CN',
   editable: true,
@@ -47,24 +49,14 @@ const rootStyle = computed(() => {
   };
 });
 
-provideLocale(resolvedLocale.value);
+provideLocale(resolvedLocale);
 
 const rootEl = ref<HTMLElement | null>(null);
 provideRootEl(rootEl);
 
-const canvasStore = useCanvasStore();
-const toolsStore = useToolsStore();
-
-// Reset all state on component initialization to ensure a clean slate
-canvasStore.reset();
-toolsStore.reset();
-
-function cloneStrokes(strokes: PainterData['strokes']): PainterData['strokes'] {
-  return strokes.map((stroke) => ({
-    ...stroke,
-    points: stroke.points.map((point) => ({ ...point })),
-  }));
-}
+const canvasStore = provideCanvasStore();
+provideToolsStore(canvasStore);
+const board = ref<InstanceType<typeof Whiteboard> | null>(null);
 
 watch(
   () => props.theme,
@@ -84,51 +76,72 @@ const themeClass = computed(() => {
   return `wb-theme-${props.theme}`;
 });
 
-watch(
-  [
-    () => props.modelValue.canvasWidth,
-    () => props.modelValue.canvasHeight,
-    () => props.modelValue.canvasBackgroundColor,
-  ],
-  ([width, height, background]) => {
-    canvasStore.canvasWidth = width ?? DEFAULT_CANVAS_WIDTH;
-    canvasStore.canvasHeight = height ?? DEFAULT_CANVAS_HEIGHT;
-    canvasStore.canvasBackgroundColor = background ?? 'transparent';
-  },
-  { immediate: true },
-);
+let lastOutput: PainterData | undefined;
+let awaitingEcho = false;
+// Subscribe to the public model fields directly. Vue's generic deep traversal also
+// enumerates the keys of every Point on every acknowledgement of a local edit.
+function observeModel() {
+  const model = props.modelValue;
+  void model.canvasWidth;
+  void model.canvasHeight;
+  void model.canvasBackgroundColor;
+  for (const stroke of model.strokes ?? []) {
+    for (const key of Object.keys(stroke) as (keyof typeof stroke)[]) void stroke[key];
+    for (const point of stroke.points) { void point.x; void point.y; }
+  }
+  return { key: props.documentKey, model: toRaw(model) };
+}
 
-// parent -> store (strokes)
-watch(
-  () => props.modelValue.strokes,
-  (val) => canvasStore.syncFromParent(val),
-  { immediate: true, deep: true },
-);
-
-// store -> parent (emit merged data)
-function emitUpdate() {
-  emit('update:modelValue', {
-    strokes: cloneStrokes(canvasStore.strokes),
-    canvasWidth: canvasStore.canvasWidth,
-    canvasHeight: canvasStore.canvasHeight,
-    canvasBackgroundColor: canvasStore.canvasBackgroundColor,
+function matchesCanvas(model: PainterData) {
+  const current = canvasStore.snapshot();
+  if (model.canvasWidth !== current.canvasWidth || model.canvasHeight !== current.canvasHeight ||
+      (model.canvasBackgroundColor ?? 'transparent') !== current.canvasBackgroundColor ||
+      model.strokes?.length !== current.strokes.length) return false;
+  return current.strokes.every((stroke, index) => {
+    const other = toRaw(model.strokes[index]!);
+    if (Object.keys(other).length !== Object.keys(stroke).length) return false;
+    for (const key of Object.keys(stroke) as (keyof typeof stroke)[]) {
+      if (key !== 'points' && stroke[key] !== other[key]) return false;
+    }
+    return stroke.points.length === other.points.length &&
+      stroke.points.every((p, i) => p.x === other.points[i]!.x && p.y === other.points[i]!.y);
   });
 }
 
-watch(() => canvasStore.dataVersion, emitUpdate);
+watch(observeModel, ({ key, model }, previous) => {
+  if (previous && key === previous.key && (model === lastOutput || awaitingEcho) && matchesCanvas(model)) return;
+  lastOutput = undefined;
+  awaitingEcho = false;
+  canvasStore.syncFromParent(model);
+}, { immediate: true });
+
+function emitUpdate() {
+  const model = canvasStore.snapshot();
+  lastOutput = { ...model, strokes: model.strokes.map(cloneStroke) };
+  awaitingEcho = true;
+  const sent = lastOutput;
+  emit('update:modelValue', sent);
+  nextTick(() => { if (lastOutput === sent) awaitingEcho = false; });
+}
+
+watch(() => canvasStore.dataVersion, emitUpdate, { flush: 'sync' });
+defineExpose({ commitText: () => board.value?.commitText() });
 </script>
 
 <template>
   <div
     ref="rootEl"
+    contenteditable="false"
     :class="['wb-root', themeClass]"
     :style="rootStyle"
   >
     <Toolbar v-if="editable" />
-    <Whiteboard :editable="editable" />
+    <Whiteboard ref="board" :editable="editable" />
     <ColorPalette v-if="editable" />
   </div>
 </template>
+
+<style src="./style.css"></style>
 
 <style scoped>
 .wb-root {

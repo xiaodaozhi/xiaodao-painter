@@ -81,7 +81,7 @@ npm run dev
 
 在浏览器打开 `http://localhost:5173` 查看演示应用。
 
-要构建独立演示页，运行 `npm run build:demo` 并打开 `dist-demo/index.html`。
+运行 `npm run build:demo` 生成演示页，再运行 `npm run preview` 通过 HTTP 访问。可将 `dist-demo/` 部署在站点子目录。
 
 ---
 
@@ -152,6 +152,7 @@ watch(data, (val) => {
 |------|------|---------|------|
 | `modelValue` (v-model) | `PainterData` | `{ strokes: [], canvasWidth: 800, canvasHeight: 600 }` | 双向绑定的绘图数据，支持 `canvasBackgroundColor`。 |
 | `editable` | `boolean` | `true` | 是否允许编辑。浏览模式隐藏编辑控件，继续显示父组件传入的绘图数据。 |
+| `documentKey` | `string \| number` | — | 文档身份，改变时清理草稿和撤销历史。 |
 | `theme` | `'light' \| 'dark'` | `'light'` | 界面主题。 |
 | `locale` | `'zh-CN' \| 'en-US'` | `'zh-CN'` | 界面语言，传入其他值回退到 `zh-CN`。 |
 | `width` | `string \| number` | `'100%'` | 组件宽度（CSS 值或 px 数值）。 |
@@ -198,7 +199,7 @@ interface Stroke {
 }
 ```
 
-坐标统一保存在**画布（SVG 用户）坐标系**中，与缩放和平移无关。组件在提交时会把负宽高的图形归一化，保证存储的包围盒始终为正。
+坐标使用 SVG 画布单位。直线保留有方向的端点差值，三角形与五角星可用带符号的高度表示朝向。
 
 ### 类型导出
 
@@ -258,7 +259,9 @@ import {
 - **纯函数工具**：命中测试、SVG 转换、i18n 都放在 `utils/` 中作为无框架依赖的纯函数，易于复用与单测。
 - **组合式 API**：业务逻辑抽离到 `composables/`（`useDrawing`、`useI18n`）与轻量 store 层（`canvas.ts`、`tools.ts`），保持单一职责。
 
-> **单实例说明**：`canvas.ts` 与 `tools.ts` 是模块级响应式单例，同一页面多个 `<Painter>` 会共享状态。若要支持多实例，应将 store 改为基于 `provide`/`inject` 的组件级 store。
+每个画板独立保存画稿、剪贴板、历史和工具。外部换稿会清除编辑草稿与旧历史。复用同一模型时可传入 `:document-key="documentId"` 区分文档。组件自身的 v-model 回传会保留历史。
+
+文字在失焦或按 Enter 时提交，Shift+Enter 换行。焦点仍在编辑器内时，宿主可先调用 `painterRef.value?.commitText()` 再读取模型保存。铅笔支持连续书写，快捷键作用于当前聚焦的画板。
 
 ---
 
@@ -304,10 +307,12 @@ import {
 npm run dev        # 启动 Vite 开发服务器（演示页）
 npm run build      # 类型检查（vue-tsc）并构建库产物
 npm run build:demo # 构建独立演示页到 ./dist-demo
-npm run preview    # 预览库的生产构建
+npm run preview    # 通过 HTTP 预览已构建的演示页
 npm run lint:check # 运行 ESLint
 npm run typecheck  # 仅类型检查
 ```
+
+完成库和演示构建后，运行 `npm test` 检查浏览器交互、子目录部署、CommonJS、ESM 和声明文件。Windows 默认使用 Edge。其他环境可运行 `npx playwright-core install chromium` 安装测试浏览器。要复测其他引擎，先运行 `npx playwright-core install firefox webkit`，再将环境变量 `PAINTER_BROWSER` 设为 `firefox` 或 `webkit`，执行 `node --test tests/painter.test.mjs`。使用默认浏览器运行 `npm run bench` 可复测 Chromium 的延迟和内存。
 
 ## 构建
 
@@ -317,6 +322,7 @@ npm run typecheck  # 仅类型检查
 |------|------|
 | `dist/xiaodao-painter.es.js` | ES 模块（供打包工具使用） |
 | `dist/xiaodao-painter.umd.js` | UMD 包（供直接 `<script>` 引入） |
+| `dist/xiaodao-painter.cjs` | CommonJS (`require`) |
 | `dist/xiaodao-painter.css` | 提取的样式表 |
 | `dist/types/` | TypeScript 类型声明 |
 

@@ -1,17 +1,19 @@
 <script setup lang="ts">
+import { computed } from 'vue';
 import type { Stroke } from './types';
 import { strokeToSvg } from './utils/svg';
 
-defineProps<{
+const props = defineProps<{
   stroke: Stroke;
   isSelected: boolean;
 }>();
+const svg = computed(() => strokeToSvg(props.stroke));
 </script>
 
 <template>
   <component
-    :is="strokeToSvg(stroke).tag"
-    v-bind="strokeToSvg(stroke).attrs"
+    :is="svg.tag"
+    v-bind="svg.attrs"
     :class="{ selected: isSelected }"
     :data-stroke-id="stroke.id"
   />

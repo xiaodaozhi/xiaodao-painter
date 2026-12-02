@@ -1,14 +1,14 @@
 <script setup lang="ts">
-import { computed, ref, onMounted, onUnmounted } from 'vue';
+import { computed, ref, watch, onMounted, onUnmounted } from 'vue';
 import { useToolsStore } from './stores/tools';
 import { useCanvasStore } from './stores/canvas';
+import { usePopover } from './composables/usePopover';
 import type { ToolType } from './types';
-import { useI18n, useRootEl } from './composables/useI18n';
+import { useI18n } from './composables/useI18n';
 
 const toolsStore = useToolsStore();
 const canvasStore = useCanvasStore();
 const { t } = useI18n();
-const rootEl = useRootEl();
 
 // Adaptive scrolling for tool buttons
 const toolsScrollRef = ref<HTMLElement | null>(null);
@@ -58,8 +58,10 @@ const showCanvasSizePopover = ref(false);
 const canvasSizeInput = ref({ width: canvasStore.canvasWidth, height: canvasStore.canvasHeight });
 
 const canvasBgInput = ref(canvasStore.canvasBackgroundColor);
+watch(() => canvasStore.documentVersion, () => { showCanvasSizePopover.value = false; });
 
-function openCanvasSizePopover() {
+function openCanvasSizePopover(event: MouseEvent) {
+  (event.currentTarget as HTMLButtonElement).focus({ preventScroll: true });
   canvasSizeInput.value = { width: canvasStore.canvasWidth, height: canvasStore.canvasHeight };
   canvasBgInput.value = canvasStore.canvasBackgroundColor;
   showCanvasSizePopover.value = true;
@@ -80,11 +82,14 @@ function selectTransparent() {
   canvasBgInput.value = 'transparent';
 }
 
+const validCanvasSize = computed(() => [canvasSizeInput.value.width, canvasSizeInput.value.height]
+  .every(value => Number.isFinite(value) && value >= 1));
+
 function confirmCanvasSize() {
+  if (!validCanvasSize.value) return;
   const w = Math.max(1, Math.round(canvasSizeInput.value.width));
   const h = Math.max(1, Math.round(canvasSizeInput.value.height));
-  canvasStore.setCanvasSize(w, h);
-  canvasStore.setCanvasBackgroundColor(canvasBgInput.value);
+  canvasStore.setCanvasSettings(w, h, canvasBgInput.value);
   showCanvasSizePopover.value = false;
 }
 
@@ -92,28 +97,12 @@ function cancelCanvasSize() {
   showCanvasSizePopover.value = false;
 }
 
-// Compute popover position relative to the root component's left/bottom edges
-const popoverStyle = computed(() => {
-  if (!rootEl?.value) return {};
-  const rect = rootEl.value.getBoundingClientRect();
-  // Popover: right of toolbar (52px + 12px) from rootEl left, 80px from rootEl bottom
-  return {
-    left: rect.left + 52 + 12 + 'px',
-    bottom: window.innerHeight - rect.bottom + 80 + 'px',
-    position: 'fixed' as const,
-  };
-});
+const panel = ref<HTMLElement | null>(null);
+const { position: popoverStyle, keydown: onPopoverKeydown } = usePopover(panel, showCanvasSizePopover, cancelCanvasSize, 80);
 
 // Close popover on outside click
 function onPopoverBackdrop(e: MouseEvent) {
   if ((e.target as HTMLElement).classList.contains('canvas-size-backdrop')) {
-    showCanvasSizePopover.value = false;
-  }
-}
-
-// Close popover on Escape
-function onPopoverKeydown(e: KeyboardEvent) {
-  if (e.key === 'Escape') {
     showCanvasSizePopover.value = false;
   }
 }
@@ -156,7 +145,7 @@ const allSelectedAreText = computed(() =>
 
 // 前景色/背景色按钮是否禁用（纯文本框时不参与）
 const fgDisabled = computed(() => allSelectedAreText.value);
-const bgDisabled = computed(() => allSelectedAreText.value);
+const bgDisabled = computed(() => hasSelection.value && canvasStore.selectedStrokes.every(s => ['text', 'pencil', 'line'].includes(s.type)));
 
 const displayTextColor = computed(() => {
   if (hasSelection.value && canvasStore.selectedTextColor !== null) {
@@ -169,20 +158,9 @@ const textColorMixed = computed(() =>
   hasTextInSelection.value && canvasStore.selectedTextColor === null,
 );
 
-function onTextColorClick() {
-  canvasStore.setColorSlot('textColor');
-  canvasStore.toggleColorPalette();
-}
-
-function onFgClick() {
-  if (fgDisabled.value) return;
-  canvasStore.setColorSlot('foreground');
-  canvasStore.toggleColorPalette();
-}
-
-function onBgClick() {
-  if (bgDisabled.value) return;
-  canvasStore.setColorSlot('background');
+function openColorPalette(event: MouseEvent, slot: typeof canvasStore.activeColorSlot) {
+  (event.currentTarget as HTMLButtonElement).focus({ preventScroll: true });
+  canvasStore.setColorSlot(slot);
   canvasStore.toggleColorPalette();
 }
 </script>
@@ -192,7 +170,8 @@ function onBgClick() {
     <!-- Scroll up button -->
     <button
       v-if="canScrollUp || canScrollDown"
-      class="scroll-btn scroll-up"
+      type="button"
+      class="scroll-btn scroll-up" :aria-label="t('scroll.up')"
       :disabled="!canScrollUp"
       @click="scrollUp"
     >
@@ -219,8 +198,10 @@ function onBgClick() {
         <button
           v-for="type in toolTypes"
           :key="type"
+          type="button"
           :class="['tool-btn', { active: toolsStore.activeTool === type }]"
           :title="t(`tool.${type}`)"
+          :aria-pressed="toolsStore.activeTool === type"
           @click="toolsStore.setTool(type)"
         >
           <!-- Select: 镂空鼠标指针 -->
@@ -397,8 +378,10 @@ function onBgClick() {
 
       <div class="tool-group nav-group">
         <button
+          type="button"
           :class="['tool-btn', { active: toolsStore.activeTool === 'zoom' }]"
           :title="t('tool.zoom')"
+          :aria-pressed="toolsStore.activeTool === 'zoom'"
           @click="toolsStore.setTool('zoom')"
         >
           <svg
@@ -442,7 +425,8 @@ function onBgClick() {
     <!-- Scroll down button -->
     <button
       v-if="canScrollUp || canScrollDown"
-      class="scroll-btn scroll-down"
+      type="button"
+      class="scroll-btn scroll-down" :aria-label="t('scroll.down')"
       :disabled="!canScrollDown"
       @click="scrollDown"
     >
@@ -464,8 +448,11 @@ function onBgClick() {
     <!-- Canvas size button -->
     <div class="canvas-size-wrapper">
       <button
+        type="button"
         class="tool-btn"
         :title="t('canvasSize.title')"
+        aria-haspopup="dialog"
+        :aria-expanded="showCanvasSizePopover"
         @click="openCanvasSizePopover"
       >
         <svg
@@ -504,10 +491,13 @@ function onBgClick() {
         <div
           v-if="showCanvasSizePopover"
           class="canvas-size-backdrop"
+          :class="'wb-theme-' + canvasStore.theme"
           @mousedown="onPopoverBackdrop"
         >
           <div
+            ref="panel"
             class="canvas-size-popover"
+            role="dialog" aria-modal="true" :aria-label="t('canvasSize.title')"
             :style="popoverStyle"
             @keydown="onPopoverKeydown"
           >
@@ -515,32 +505,34 @@ function onBgClick() {
               {{ t('canvasSize.title') }}
             </div>
             <div class="popover-field">
-              <label class="popover-label">{{ t('canvasSize.width') }}</label>
-              <input
-                ref="widthInput"
-                v-model.number="canvasSizeInput.width"
-                type="number"
-                min="1"
-                class="popover-input"
-                @keydown.enter="confirmCanvasSize"
-              >
+              <label class="popover-label">{{ t('canvasSize.width') }}
+                <input
+                  v-model.number="canvasSizeInput.width"
+                  type="number"
+                  min="1"
+                  class="popover-input"
+                  @keydown.enter.stop.prevent="confirmCanvasSize"
+                >
+              </label>
               <span class="popover-unit">px</span>
             </div>
             <div class="popover-field">
-              <label class="popover-label">{{ t('canvasSize.height') }}</label>
-              <input
-                v-model.number="canvasSizeInput.height"
-                type="number"
-                min="1"
-                class="popover-input"
-                @keydown.enter="confirmCanvasSize"
-              >
+              <label class="popover-label">{{ t('canvasSize.height') }}
+                <input
+                  v-model.number="canvasSizeInput.height"
+                  type="number"
+                  min="1"
+                  class="popover-input"
+                  @keydown.enter.stop.prevent="confirmCanvasSize"
+                >
+              </label>
               <span class="popover-unit">px</span>
             </div>
             <div class="popover-field">
-              <label class="popover-label">{{ t('canvasSize.background') }}</label>
+              <span class="popover-label">{{ t('canvasSize.background') }}</span>
               <div class="bg-color-row">
                 <button
+                  type="button"
                   :class="['bg-radio-btn', { active: canvasBgInput !== 'transparent' }]"
                   :title="t('canvasSize.solidColor')"
                   @click="selectSolidColor"
@@ -549,15 +541,17 @@ function onBgClick() {
                     class="bg-color-fill"
                     :style="{ background: canvasBgInput === 'transparent' ? '#ffffff' : canvasBgInput }"
                   />
-                  <input
-                    ref="hiddenColorInput"
-                    type="color"
-                    class="hidden-color-input"
-                    :value="canvasBgInput === 'transparent' ? '#ffffff' : canvasBgInput"
-                    @change="onColorInputChange"
-                  >
                 </button>
+                <input
+                  ref="hiddenColorInput"
+                  type="color" tabindex="-1" :aria-label="t('canvasSize.solidColor')"
+                  class="hidden-color-input"
+                  :value="canvasBgInput === 'transparent' ? '#ffffff' : canvasBgInput"
+                  @change="onColorInputChange"
+                >
+
                 <button
+                  type="button"
                   :class="['bg-radio-btn', 'bg-radio-btn--transparent', { active: canvasBgInput === 'transparent' }]"
                   :title="t('canvasSize.transparent')"
                   @click="selectTransparent"
@@ -583,13 +577,15 @@ function onBgClick() {
             </div>
             <div class="popover-actions">
               <button
+                type="button"
                 class="popover-btn cancel"
                 @click="cancelCanvasSize"
               >
                 {{ t('canvasSize.cancel') }}
               </button>
               <button
-                class="popover-btn confirm"
+                type="button"
+                class="popover-btn confirm" :disabled="!validCanvasSize"
                 @click="confirmCanvasSize"
               >
                 {{ t('canvasSize.confirm') }}
@@ -601,12 +597,14 @@ function onBgClick() {
     </div>
 
     <div class="color-section">
-      <div
+      <button
         v-if="hasTextInSelection"
-        class="color-indicator"
+        type="button"
+        class="color-indicator" aria-haspopup="dialog"
         :class="{ active: canvasStore.showColorPalette && canvasStore.activeColorSlot === 'textColor' }"
         :title="t('color.textColor')"
-        @click="onTextColorClick"
+        :aria-expanded="canvasStore.showColorPalette && canvasStore.activeColorSlot === 'textColor'"
+        @click="openColorPalette($event, 'textColor')"
       >
         <div class="color-swatch text-color-swatch">
           <svg
@@ -656,15 +654,18 @@ function onBgClick() {
             />
           </svg>
         </div>
-      </div>
-      <div
-        class="color-indicator"
+      </button>
+      <button
+        type="button"
+        class="color-indicator" aria-haspopup="dialog"
         :class="{
           active: canvasStore.showColorPalette && canvasStore.activeColorSlot === 'foreground',
           disabled: fgDisabled,
         }"
         :title="t('color.foreground')"
-        @click="onFgClick"
+        :disabled="fgDisabled"
+        :aria-expanded="canvasStore.showColorPalette && canvasStore.activeColorSlot === 'foreground'"
+        @click="openColorPalette($event, 'foreground')"
       >
         <div
           class="color-swatch fg"
@@ -694,15 +695,18 @@ function onBgClick() {
             />
           </svg>
         </div>
-      </div>
-      <div
-        class="color-indicator"
+      </button>
+      <button
+        type="button"
+        class="color-indicator" aria-haspopup="dialog"
         :class="{
           active: canvasStore.showColorPalette && canvasStore.activeColorSlot === 'background',
           disabled: bgDisabled,
         }"
         :title="t('color.background')"
-        @click="onBgClick"
+        :disabled="bgDisabled"
+        :aria-expanded="canvasStore.showColorPalette && canvasStore.activeColorSlot === 'background'"
+        @click="openColorPalette($event, 'background')"
       >
         <div
           class="color-swatch bg"
@@ -748,7 +752,7 @@ function onBgClick() {
             />
           </svg>
         </div>
-      </div>
+      </button>
     </div>
   </div>
 </template>
@@ -871,6 +875,7 @@ function onBgClick() {
 
 /* Popover */
 .canvas-size-popover {
+  position: fixed; box-sizing: border-box; max-width: calc(100vw - 8px); max-height: calc(100vh - 8px); overflow: auto;
   background: var(--wb-surface-toolbar);
   border: 1px solid var(--wb-border);
   border-radius: 8px;
@@ -894,6 +899,7 @@ function onBgClick() {
   margin-bottom: 8px;
 }
 
+.popover-label:has(input) { display: flex; align-items: center; gap: 8px; width: auto; }
 .popover-label {
   font-size: 12px;
   color: var(--wb-text-secondary);
@@ -1018,6 +1024,7 @@ function onBgClick() {
 }
 
 .color-indicator {
+  font: inherit; background: none; padding: 0;
   width: 32px;
   height: 32px;
   border-radius: 8px;

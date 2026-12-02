@@ -46,8 +46,8 @@ xiaodao-painter/
 │           ├── types/
 │           │   └── index.ts            # All type definitions + exported constants
 │           ├── stores/
-│           │   ├── canvas.ts           # Singleton reactive store: strokes, colors, pan/zoom, undo/redo, clipboard
-│           │   └── tools.ts            # Singleton reactive store: activeTool + setTool()
+│           │   ├── canvas.ts           # Instance-scoped store: strokes, colors, pan/zoom, undo/redo, clipboard
+│           │   └── tools.ts            # Instance-scoped store: activeTool + setTool()
 │           ├── composables/
 │           │   ├── useDrawing.ts       # Pointer/touch engine: draw / select / resize / pan / zoom / text
 │           │   └── useI18n.ts          # provideLocale / provideRootEl + useI18n()
@@ -57,7 +57,7 @@ xiaodao-painter/
 │               └── i18n.ts             # zh-CN / en-US dictionaries + t()
 ```
 
-**Dependency Direction**: `App.vue → Painter.vue → stores/* + composables/* + components/*`; `useDrawing.ts → canvas.store + tools.store + utils/geometry`; `StrokeRenderer.vue → utils/svg`; `Toolbar.vue → canvas.store + tools.store + utils/i18n`. All UI modules share the two module-level singleton stores (`canvas.ts`, `tools.ts`).
+Painter provides the canvas and tool stores to its descendants. The drawing composable uses these stores and the geometry helpers. StrokeRenderer converts each stroke to SVG.
 
 ---
 
@@ -119,22 +119,14 @@ export const HIT_THRESHOLD = 8;
 
 ## 4. State Management
 
-State lives in two module-level reactive singletons created with `reactive()`:
+Each Painter creates its own reactive stores during setup.
 
 | Store | Responsibility |
 | --- | --- |
 | `canvas.ts` | `strokes[]`, `selectedStrokeIds` (`Set`), foreground/background/text colors, active color slot, stroke width, canvas size, pan/zoom, undo/redo stacks, internal clipboard, text-edit state, theme, `dataVersion`. |
 | `tools.ts` | `activeTool` and `setTool()` (clears selection when leaving `select`). |
 
-`canvas.ts` exposes a single `state` object; `useCanvasStore()` returns it directly:
-
-```ts
-export function useCanvasStore(): CanvasStore {
-  return state;
-}
-```
-
-**Limitation / implication:** because the store is module-scoped, every `useCanvasStore()` call across the app returns the same object. The current design assumes a single active `<Painter>` per page (`.reset()` is called on `Painter.vue` setup to guarantee a clean slate). Rendering two `<Painter>` instances on one page would share state. To support multiple instances, promote the store to a `provide`/`inject` scoped store per component.
+Descendants use `useCanvasStore()` and `useToolsStore()` to inject the nearest painter’s state. An editor and read-only previews can coexist in one page.
 
 ### 4.1 Core State
 
@@ -151,7 +143,7 @@ export function useCanvasStore(): CanvasStore {
 | `zoomLevel` | `ref<number>` | Zoom factor; clamped to `ZOOM_STEPS` |
 | `editingTextId` / `hoveredTextId` | `ref<string \| null>` | Text editing / hover state |
 | `isSelecting` / `selectionBox` | `ref` | Marquee selection box |
-| `undoStack` / `redoStack` | `ref<Stroke[][]>` | Snapshot stacks (snapshots are deep copies) |
+| `undoStack` / `redoStack` | `shallowRef<PainterData[]>` | Up to 100 edits. Snapshots share unchanged internal strokes. |
 | `theme` | `ref<'light' | 'dark'>` | Theme mode |
 | `dataVersion` | `ref<number>` | Bumped on structural edits to trigger `v-model` emit |
 
@@ -161,7 +153,7 @@ Derived (computed) selectors: `selectedStrokes`, `selectedStroke`, `selectedStro
 
 ### 4.2 v-model Sync Protocol
 
-`Painter.vue` watches the parent's strokes, canvas dimensions, and background in both modes. It deep-clones incoming strokes through `syncFromParent()`. Local drawing edits increment `dataVersion`, triggering an `update:modelValue` event with a snapshot.
+Both modes observe external model changes, including in-place point edits. Each published snapshot owns its strokes and points. Local feedback preserves history. An external replacement, edit or changed `documentKey` starts a fresh history and discards pending gestures and text.
 
 ---
 
@@ -206,11 +198,11 @@ Each `Stroke` is rendered by `StrokeRenderer.vue`, which calls `strokeToSvg(stro
 | `rect` | `<rect>` | Normalized to positive width/height. |
 | `triangle` | `<polygon>` | Vertices from `triangleVertices()`. |
 | `star` | `<polygon>` | 5-point star from `starVertices()` (inner ratio 0.382). |
-| `text` | `foreignObject` | Rendered as an editable `<div>` in `Whiteboard.vue` instead. |
+| `text` | `foreignObject` | Rendered as an editable `<div>` in `TextStroke.vue` instead. |
 
 Text strokes are special: they emit a `<foreignObject>` wrapping a `contenteditable` `<div>` so the user can type directly. `SelectionOverlay.vue` draws the dashed bounding box and resize handles: 8 for closed shapes, 6 for text (no north/south handles), and 2 endpoints for lines.
 
-Rendering is declarative (Vue-driven), not a manual draw loop. The grid background, canvas-border, strokes layer, preview stroke, selection overlays, and hover outline are all SVG nodes bound to store state. Zoom and pan come for free from the wrapper transform, so no per-frame redraw logic is needed.
+Vue renders the strokes and selection overlays. CSS draws the checkerboard and transforms the canvas. Drag previews update at most once per animation frame.
 
 ---
 
@@ -246,10 +238,10 @@ Pure, Vue-free helpers in `utils/geometry.ts` and `utils/svg.ts`:
 ### 8.2 Touch
 
 - Single-finger drag draws / selects / pans depending on the active tool.
-- Two-finger pinch (only when the zoom tool is active) zooms continuously via `continuousZoomAt()`.
-- Double-click/tap (when not in text tool) enters text-edit on an existing text stroke.
+- Pinch with the zoom tool or in browse mode to zoom around the fingers.
+- Use the text tool to tap existing text. The selection tool supports double-click editing.
 
-### 8.3 Keyboard (global)
+### 8.3 Keyboard in the focused painter
 
 | Keys | Action |
 | --- | --- |
@@ -265,7 +257,7 @@ Modifier keys during drag: **Ctrl** constrains closed shapes to 1:1; **Shift** c
 
 - Text strokes are created on pointer-up (deferred from pointer-down).
 - Editing uses an inline `contenteditable` `<div>`; commit on `Enter` (single-line) or blur, cancel on `Escape`.
-- Empty text on commit removes the stroke and pops its creation undo entry (no empty history).
+- New text remains a local draft until committed. Escape discards the draft. Shift+Enter preserves line breaks. A host can call `commitText()` before reading the model.
 - When a single text stroke is selected, a floating bar exposes font-size +/- and left/center/right alignment.
 
 ---
@@ -294,15 +286,14 @@ Theme is realized with CSS custom properties in `style.css`:
 
 ## 11. Responsive Adaptation
 
-`Whiteboard.vue` mounts a `ResizeObserver` on the parent container. On any size change (and on mount) it recenters the canvas inside its parent via `setPan((cw2 - cw) / 2, (ch2 - ch) / 2)`. The `width`/`height` props accept either a string (`'100%'`) or a number (pixels); the root element stretches accordingly, and the canvas centers within it.
+The initial view is centered. Resizing the viewport preserves its center in canvas coordinates. The zoom controls can fit the canvas to the viewport or reset to 100%. Text elements share a ResizeObserver for display bounds.
 
 ---
 
 ## 12. Undo / Redo
 
-Undo/redo is **snapshot-based**. `pushUndo()` deep-clones the entire `strokes` array (including `points`) onto `undoStack` and clears `redoStack`. Mutations call `pushUndo()` *before* applying the change (`addStroke`, `updateStroke`, `delete…`, `move…`, `paste…`, color/align changes). `undo()`/`redo()` swap the working array with the stacks. `dataVersion` is bumped after structural edits so the `v-model` watcher emits an update.
+Each committed edit records a snapshot of the immutable stroke list and canvas settings. Unchanged strokes and points are shared internally. Undo and redo restore settings and strokes together. Pointer previews and unchanged selections leave the history intact.
 
-Text creation is special: an empty text stroke pushes an undo entry on creation; if the user cancels or leaves it empty, that entry is popped so no empty history is recorded.
 
 ---
 
@@ -314,7 +305,6 @@ Text creation is special: an empty text stroke pushes an undo entry on creation;
 
 ### 13.2 State & Files
 - **Persistence**: export/import JSON, PNG, and standalone SVG (the serializable `PainterData` already makes this straightforward).
-- **Multi-instance**: replace the module-level singleton store with a `provide`/`inject` scoped store so multiple `<Painter>` components can coexist.
 
 ### 13.3 Interaction
 - Snap-to-grid / alignment guides.
@@ -331,17 +321,17 @@ Text creation is special: an empty text stroke pushes an undo entry on creation;
 ## 14. Development Notes
 
 1. **Manual coordinate transform.** All screen→canvas conversions use `wrapper.getBoundingClientRect()` + `zoomLevel` division, never `getScreenCTM()`, to stay consistent with iOS Safari behavior under CSS transforms.
-2. **Module-level singleton store.** `canvas.ts`/`tools.ts` are shared module state. `Painter.vue` calls `.reset()` on setup to avoid cross-instance leakage; multi-instance support requires scoping the store per component.
+2. **Scoped state.** Canvas, tools, history and clipboard belong to the mounted component.
 3. **Integer coordinates.** Pencil points and bounding boxes are rounded at commit time to keep serialized data compact; smoothing (`Q` curves) is applied at render time.
 4. **View state.** Pan, zoom, and mode are independent of `PainterData`. Only drawing edits trigger a model update.
 5. **TypeScript strict.** All function parameters/returns are annotated; `vue-tsc` runs during `build`.
-6. **Cross-platform input.** `onMouseDown/Move/Up` and `onTouchStart/Move/End` are unified through shared `handlePointer*` handlers; modifier keys use `e.ctrlKey || e.metaKey` for macOS compatibility.
+6. **Input.** Pointer capture keeps drags active outside the canvas. Cancellation clears the preview. Pointer events supply the current modifiers.
 
 ---
 
 ## 15. Build & Outputs
 
-- `npm run build` builds the library (ESM + UMD + CSS + types) via `vite.config.ts` (lib mode) into `dist/`.
+- `npm run build` builds the library (ESM + CommonJS + UMD + CSS + types) via `vite.config.ts` (lib mode) into `dist/`.
 - `npm run build:demo` builds the demo page (`index.html` + `App.vue`) via `vite.demo.config.ts` into `dist-demo/`, usable as a static site.
 - Both `dist` and `dist-demo` are git-ignored and treated identically.
 

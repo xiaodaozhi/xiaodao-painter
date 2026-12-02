@@ -1,775 +1,394 @@
-import { ref, computed, watch, onScopeDispose } from 'vue';
-import type { Ref } from 'vue';
-import type { Point, Stroke } from '../types';
+import { computed, onScopeDispose, ref, shallowRef, watch, type Ref } from 'vue';
 import { useCanvasStore } from '../stores/canvas';
 import { useToolsStore } from '../stores/tools';
-import { hitTestStroke, computeBoundingBox } from '../utils/geometry';
+import type { Point, Stroke } from '../types';
+import type { Bounds } from '../utils/geometry';
+import { drawBounds, resizeStroke } from '../utils/transform';
 
-export function useDrawing(whiteboardRef: Ref<HTMLElement | null>, editable: Readonly<Ref<boolean>>) {
-  const canvasStore = useCanvasStore();
-  const toolsStore = useToolsStore();
+type Gesture =
+  | { kind: 'pan'; screen: Point; pan: Point }
+  | { kind: 'draw'; stroke: Stroke; start: Point }
+  | { kind: 'select' | 'move' | 'text'; start: Point }
+  | { kind: 'resize'; start: Point; stroke: Stroke; box: Bounds; handle: string };
 
-  const isDrawing = ref(false);
-  const startPoint = ref<Point>({ x: 0, y: 0 });
-  const currentPoint = ref<Point>({ x: 0, y: 0 });
-  const pencilPoints = ref<Point[]>([]);
-  const constrainRatio = ref(false);
-  const centerOut = ref(false);
-  const snapAngle = ref(false);
-
-  // 移动笔画相关
-  const isMoving = ref(false);
-  const moveStartPositions = ref<Map<string, { x: number; y: number; width: number; height: number; points: Point[] }>>(new Map());
-
-  // 缩放笔画相关
-  const isResizing = ref(false);
-  const resizeTargetId = ref<string | null>(null);
-  const resizeHandle = ref('');
+export function useDrawing(wrapper: Ref<HTMLElement | null>, editable: Readonly<Ref<boolean>>) {
+  const canvas = useCanvasStore();
+  const tools = useToolsStore();
+  const previewStroke = shallowRef<Stroke | null>(null);
+  const resized = shallowRef<Stroke | null>(null);
+  const translation = shallowRef<Point | null>(null);
+  const draft = shallowRef<Stroke | null>(null);
   const resizeCursor = ref('');
-  const resizeOriginal = ref<{ x: number; y: number; width: number; height: number; type: string } | null>(null);
+  const pointers = new Map<number, Point>();
+  let active: number | null = null;
+  let gesture: Gesture | null = null;
+  let pinch: { distance: number; zoom: number; anchor: Point } | null = null;
+  let lastTextTap: { id: string; time: number } | null = null;
+  let frame = 0;
+  let pendingMove: { event: PointerEvent; position: Point } | null = null;
+  let capture: HTMLElement | null = null;
 
-  // 平移画布
-  const isPanning = ref(false);
-  const panStartScreenX = ref(0);
-  const panStartScreenY = ref(0);
-  const panStartPanX = ref(0);
-  const panStartPanY = ref(0);
-
-  // Text tool pending click state
-  const textClickPending = ref(false);
-
-  // Callback to read text content from DOM (set by Whiteboard.vue)
-  let textContentGetter: (() => string | null) | null = null;
-
-  function setTextContentGetter(getter: () => string | null) {
-    textContentGetter = getter;
-  }
-
-  /** Save the current editing text to the stroke without switching tools */
-  function saveCurrentTextEdit() {
-    const id = canvasStore.editingTextId;
-    if (!id) return;
-    const draft = textContentGetter?.();
-    canvasStore.editingTextId = null;
-    const stroke = canvasStore.strokes.find((s) => s.id === id);
-    if (!stroke) return;
-    const text = draft ?? stroke.text ?? '';
-    if (!text.trim()) {
-      canvasStore.strokes = canvasStore.strokes.filter((s) => s.id !== id);
-      if (!stroke.text) canvasStore.undoStack.pop();
-      canvasStore.dataVersion++;
-    } else if (text !== stroke.text) {
-      canvasStore.updateStroke(id, { text });
-      canvasStore.dataVersion++;
-    }
-  }
-
-  function handlePanMove(event: MouseEvent) {
-    if (!isPanning.value) return;
-    const dx = event.clientX - panStartScreenX.value;
-    const dy = event.clientY - panStartScreenY.value;
-    canvasStore.setPan(
-      panStartPanX.value + dx,
-      panStartPanY.value + dy,
-    );
-  }
-
-  function handlePanEnd() {
-    if (!isPanning.value) return;
-    isPanning.value = false;
-    window.removeEventListener('mousemove', handlePanMove);
-    window.removeEventListener('mouseup', handlePanEnd);
-    window.removeEventListener('touchmove', handlePanTouchMove);
-    window.removeEventListener('touchend', handlePanEnd);
-    window.removeEventListener('touchcancel', handlePanEnd);
-  }
-
-  function applyModifiers(type: string, sx: number, sy: number, cx: number, cy: number) {
-    let dx = cx - sx;
-    let dy = cy - sy;
-
-    // 闭合图形：圆形/矩形/三角形/五角星
-    const isClosed = type === 'circle' || type === 'rect' || type === 'triangle' || type === 'star';
-
-    if (type === 'line' && snapAngle.value) {
-      // 直线角度锁定（45° 倍数）
-      const angle = Math.atan2(dy, dx);
-      const snapped = Math.round(angle / (Math.PI / 4)) * (Math.PI / 4);
-      const len = Math.hypot(dx, dy);
-      dx = Math.cos(snapped) * len;
-      dy = Math.sin(snapped) * len;
-    }
-
-    if (isClosed) {
-      if (constrainRatio.value) {
-        // 1:1 纵横比
-        const maxDim = Math.max(Math.abs(dx), Math.abs(dy));
-        dx = dx >= 0 ? maxDim : -maxDim;
-        dy = dy >= 0 ? maxDim : -maxDim;
-      }
-      if (centerOut.value) {
-        // 以起始点为中心扩展
-        const bbox = computeClosedBbox(sx, sy, sx + dx, sy + dy);
-        const cdx = bbox.width;
-        const cdy = bbox.height;
-        return {
-          x: sx - cdx,
-          y: sy - cdy,
-          width: cdx * 2,
-          height: cdy * 2,
-        };
-      }
-    }
-
-    const isDirectional = type === 'line' || type === 'triangle' || type === 'star';
-    if (isDirectional) {
-      return { x: sx, y: sy, width: dx, height: dy };
-    }
-    return computeClosedBbox(sx, sy, sx + dx, sy + dy);
-  }
-
-  function computeClosedBbox(x1: number, y1: number, x2: number, y2: number) {
-    return {
-      x: Math.min(x1, x2),
-      y: Math.min(y1, y2),
-      width: Math.abs(x2 - x1),
-      height: Math.abs(y2 - y1),
-    };
-  }
-
-  const previewStroke = computed<Stroke | null>(() => {
-    if (!isDrawing.value) return null;
-    const type = toolsStore.activeTool;
-    if (type === 'select' || type === 'pan' || type === 'zoom' || type === 'text') return null;
-
-    const { x, y } = startPoint.value;
-    const { x: cx, y: cy } = currentPoint.value;
-
-    if (type === 'pencil') {
-      const bbox = computeBoundingBox(pencilPoints.value);
-      return {
-        id: '__preview__',
-        type: 'pencil',
-        ...bbox,
-        points: [...pencilPoints.value],
-        strokeColor: canvasStore.foregroundColor,
-        fillColor: 'none',
-        strokeWidth: canvasStore.strokeWidth,
-      };
-    }
-
-    const bbox = applyModifiers(type, x, y, cx, cy);
-
-    return {
-      id: '__preview__',
-      type,
-      ...bbox,
-      points: [],
-      strokeColor: canvasStore.foregroundColor,
-      fillColor: type === 'line' ? 'none' : canvasStore.backgroundColor,
-      strokeWidth: canvasStore.strokeWidth,
-    };
+  const displayed = computed(() => {
+    let items = canvas.strokes;
+    if (resized.value) items = items.map((s) => (s.id === resized.value!.id ? resized.value! : s));
+    return draft.value ? [...items, draft.value] : items;
   });
-
-  /**
-   * Convert mouse event coordinates to SVG canvas coordinates.
-   * Uses the same manual calculation as pointerDown for cross-browser consistency.
-   */
-  function getSVGPoint(event: MouseEvent): Point {
-    return pointerDown(event.clientX, event.clientY);
+  function point(e: MouseEvent) {
+    const rect = wrapper.value!.getBoundingClientRect();
+    return { x: (e.clientX - rect.left) / canvas.zoomLevel, y: (e.clientY - rect.top) / canvas.zoomLevel };
   }
-
-  // --- Shared pointer coordinate helpers ---
-
-  /**
-   * Convert client (screen) coordinates to SVG canvas coordinates.
-   * Uses manual calculation from the wrapper's bounding rect + zoom level
-   * instead of getScreenCTM(), which is unreliable on iOS Safari when
-   * ancestor elements use CSS transforms with will-change.
-   */
-  function pointerDown(clientX: number, clientY: number) {
-    const container = whiteboardRef.value;
-    if (!container) return { x: 0, y: 0 };
-    const rect = container.getBoundingClientRect();
-    return {
-      x: (clientX - rect.left) / canvasStore.zoomLevel,
-      y: (clientY - rect.top) / canvasStore.zoomLevel,
-    };
+  function viewportPoint(x: number, y: number) {
+    const rect = wrapper.value!.parentElement!.getBoundingClientRect();
+    return { x: x - rect.left, y: y - rect.top };
   }
-
-  function onMouseDown(event: MouseEvent) {
-    handlePointerDown(event.clientX, event.clientY, event.type === 'mousedown' ? event : undefined);
-  }
-
-  function onTouchStart(event: TouchEvent) {
-    if (event.touches.length !== 1) return;
-    event.preventDefault();
-    const touch = event.touches[0]!;
-    handlePointerDown(touch.clientX, touch.clientY);
-  }
-
-  function handlePointerDown(clientX: number, clientY: number, mouseEvent?: MouseEvent) {
-    const pt = pointerDown(clientX, clientY);
-
-    // If a text edit is active and user clicks the canvas with a non-text tool,
-    // auto-save the current text edit first
-    if (editable.value && canvasStore.editingTextId && toolsStore.activeTool !== 'text') {
-      saveCurrentTextEdit();
-    }
-
-    // Pan tool
-    if (!editable.value || toolsStore.activeTool === 'pan') {
-      isPanning.value = true;
-      panStartScreenX.value = clientX;
-      panStartScreenY.value = clientY;
-      panStartPanX.value = canvasStore.panX;
-      panStartPanY.value = canvasStore.panY;
-      window.addEventListener('mousemove', handlePanMove);
-      window.addEventListener('mouseup', handlePanEnd);
-      window.addEventListener('touchmove', handlePanTouchMove, { passive: false });
-      window.addEventListener('touchend', handlePanEnd);
-      window.addEventListener('touchcancel', handlePanEnd);
-      return;
-    }
-
-    // Zoom tool (mouse only - right-click to zoom out; touch uses pinch gesture handled separately)
-    if (toolsStore.activeTool === 'zoom' && mouseEvent) {
-      const factor = mouseEvent.button === 2 ? 0.8 : 1.25;
-      const wrapper = whiteboardRef.value;
-      if (wrapper) {
-        const rect = wrapper.getBoundingClientRect();
-        canvasStore.zoomAt(clientX - rect.left, clientY - rect.top, factor);
-      }
-      return;
-    }
-
-    // Text tool: defer creation until pointer up
-    if (toolsStore.activeTool === 'text') {
-      const editingId = canvasStore.editingTextId;
-      if (editingId) {
-        // If currently editing, check if click is within the editing text box
-        const editingStroke = canvasStore.strokes.find((s) => s.id === editingId);
-        if (editingStroke && hitTestStroke(pt, editingStroke)) {
-          // Click inside editing text → let the contenteditable handle it naturally
-          return;
-        }
-      } else {
-        const hit = [...canvasStore.strokes].reverse().find((s) => hitTestStroke(pt, s));
-        if (hit && hit.type === 'text') {
-          // Click on existing text → enter edit mode
-          canvasStore.hoveredTextId = null;
-          saveCurrentTextEdit();
-          canvasStore.pushUndo();
-          canvasStore.editingTextId = hit.id;
-          return;
-        }
-      }
-      textClickPending.value = true;
-      startPoint.value = pt;
-      // Don't start drawing - text is created on pointer up
-      return;
-    }
-
-    startPoint.value = pt;
-    currentPoint.value = pt;
-    isDrawing.value = true;
-
-    if (toolsStore.activeTool === 'pencil') {
-      pencilPoints.value = [pt];
-    }
-
-    if (toolsStore.activeTool === 'select') {
-      const hit = [...canvasStore.strokes].reverse().find((s) => hitTestStroke(pt, s));
-      if (hit && canvasStore.isSelected(hit.id)) {
-        canvasStore.pushUndo();
-        isMoving.value = true;
-        moveStartPositions.value.clear();
-        for (const s of canvasStore.selectedStrokes) {
-          moveStartPositions.value.set(s.id, {
-            x: s.x, y: s.y, width: s.width, height: s.height,
-            points: s.points.map((p) => ({ ...p })),
-          });
-        }
-        canvasStore.isSelecting = false;
-        canvasStore.selectionBox = null;
-      } else {
-        isMoving.value = false;
-        canvasStore.isSelecting = true;
-        canvasStore.selectionBox = { x: pt.x, y: pt.y, width: 0, height: 0 };
-      }
-    }
-  }
-
-  function onMouseMove(event: MouseEvent) {
-    handlePointerMove(event.clientX, event.clientY);
-  }
-
-  function onTouchMove(event: TouchEvent) {
-    if (event.touches.length !== 1) return;
-    event.preventDefault();
-    const touch = event.touches[0]!;
-    handlePointerMove(touch.clientX, touch.clientY);
-  }
-
-  function handlePointerMove(clientX: number, clientY: number) {
-    if (!editable.value) return;
-    const pt = pointerDown(clientX, clientY);
-
-    // Text tool: hover detection for existing text strokes (skip when editing)
-    if (toolsStore.activeTool === 'text' && !isDrawing.value && !canvasStore.editingTextId) {
-      const hit = [...canvasStore.strokes].reverse().find((s) => hitTestStroke(pt, s));
-      canvasStore.hoveredTextId = (hit && hit.type === 'text') ? hit.id : null;
-    } else if (!isDrawing.value) {
-      canvasStore.hoveredTextId = null;
-    }
-
-    if (!isDrawing.value) return;
-    currentPoint.value = pt;
-
-    if (toolsStore.activeTool === 'pencil') {
-      pencilPoints.value.push(pt);
-    }
-
-    if (toolsStore.activeTool === 'select') {
-      if (isMoving.value) {
-        const dx = pt.x - startPoint.value.x;
-        const dy = pt.y - startPoint.value.y;
-        for (const s of canvasStore.selectedStrokes) {
-          const orig = moveStartPositions.value.get(s.id);
-          if (!orig) continue;
-          canvasStore.updateStroke(s.id, {
-            x: orig.x + dx,
-            y: orig.y + dy,
-            points: orig.points.map((p) => ({ x: p.x + dx, y: p.y + dy })),
-          });
-        }
-      } else {
-        canvasStore.selectionBox = {
-          x: Math.min(startPoint.value.x, pt.x),
-          y: Math.min(startPoint.value.y, pt.y),
-          width: Math.abs(pt.x - startPoint.value.x),
-          height: Math.abs(pt.y - startPoint.value.y),
-        };
-      }
-    }
-  }
-
-  // --- Pan touch handlers ---
-
-  function handlePanTouchMove(event: TouchEvent) {
-    if (!isPanning.value || event.touches.length !== 1) return;
-    event.preventDefault();
-    const touch = event.touches[0]!;
-    const dx = touch.clientX - panStartScreenX.value;
-    const dy = touch.clientY - panStartScreenY.value;
-    canvasStore.setPan(panStartPanX.value + dx, panStartPanY.value + dy);
-  }
-
-  function onMouseUp(event: MouseEvent) {
-    handlePointerUp(event.clientX, event.clientY);
-  }
-
-  function onTouchEnd(event: TouchEvent) {
-    const touch = event.changedTouches[0];
-    if (!touch) return;
-    handlePointerUp(touch.clientX, touch.clientY);
-  }
-
-  function handlePointerUp(clientX: number, clientY: number) {
-    if (!editable.value) return;
-    // Zoom tool - no action on mouseup
-    if (toolsStore.activeTool === 'zoom') return;
-
-    // Text tool - create on pointer up
-    if (toolsStore.activeTool === 'text') {
-      if (textClickPending.value) {
-        textClickPending.value = false;
-        // Auto-save any previous text edit before creating a new one
-        saveCurrentTextEdit();
-        const stroke = canvasStore.buildStroke('text', startPoint.value.x, startPoint.value.y, 0, 0, []);
-        canvasStore.addStroke(stroke);
-        canvasStore.editingTextId = stroke.id;
-      }
-      return;
-    }
-
-    if (!isDrawing.value) return;
-    isDrawing.value = false;
-
-    const pt = pointerDown(clientX, clientY);
-    const dx = pt.x - startPoint.value.x;
-    const dy = pt.y - startPoint.value.y;
-    const dist = Math.hypot(dx, dy);
-
-    // 选择工具
-    if (toolsStore.activeTool === 'select') {
-      if (isMoving.value) {
-        isMoving.value = false;
-        moveStartPositions.value.clear();
-        canvasStore.dataVersion++;
-      } else {
-        canvasStore.isSelecting = false;
-
-        if (dist < 3) {
-          const hit = [...canvasStore.strokes].reverse().find((s) => hitTestStroke(pt, s));
-          canvasStore.selectStroke(hit?.id ?? null);
-        } else {
-          const box = canvasStore.selectionBox!;
-          const ids: string[] = [];
-          for (const s of [...canvasStore.strokes].reverse()) {
-            const b = canvasStore.getStrokeDisplayBounds(s);
-            if (
-              b.x >= box.x && b.x + b.width <= box.x + box.width
-              && b.y >= box.y && b.y + b.height <= box.y + box.height
-            ) {
-              ids.push(s.id);
-            }
-          }
-          canvasStore.selectStrokes(ids);
-        }
-        canvasStore.selectionBox = null;
-      }
-      return;
-    }
-
-    // 非选择模式：短拖不做选中
-    if (dist < 3) {
-      canvasStore.clearSelection();
-      return;
-    }
-
-    // Drag: create stroke
-    const type = toolsStore.activeTool;
-    const { x, y } = startPoint.value;
-
-    if (type === 'pencil') {
-      if (pencilPoints.value.length < 2) {
-        canvasStore.clearSelection();
-        return;
-      }
-      // 存储时四舍五入为整数，降低存储空间；渲染时通过Q曲线实现平滑
-      const roundedPoints = pencilPoints.value.map((p) => ({
-        x: Math.round(p.x),
-        y: Math.round(p.y),
-      }));
-      const bbox = computeBoundingBox(roundedPoints);
-      if (bbox.width < 3 && bbox.height < 3) {
-        canvasStore.clearSelection();
-        return;
-      }
-      const stroke = canvasStore.buildStroke('pencil', bbox.x, bbox.y, bbox.width, bbox.height, roundedPoints);
-      canvasStore.addStroke(stroke);
-      toolsStore.setTool('select');
-      return;
-    }
-
-    const w = pt.x - x;
-    const h = pt.y - y;
-    if (Math.abs(w) < 3 && Math.abs(h) < 3) {
-      canvasStore.clearSelection();
-      return;
-    }
-
-    const bbox = applyModifiers(type, x, y, pt.x, pt.y);
-
-    const stroke = canvasStore.buildStroke(type, bbox.x, bbox.y, bbox.width, bbox.height, []);
-    canvasStore.addStroke(stroke);
-    toolsStore.setTool('select');
-  }
-
-  // Text editing functions
-  function commitTextEdit() {
-    saveCurrentTextEdit();
-    if (toolsStore.activeTool === 'text') {
-      toolsStore.setTool('select');
-    }
-  }
-
-  function cancelTextEdit(strokeId: string) {
-    const stroke = canvasStore.strokes.find((s) => s.id === strokeId);
-    if (!stroke) return;
-    if (!stroke.text || !stroke.text.trim()) {
-      // Empty text: remove the stroke from both strokes and undo stack
-      canvasStore.strokes = canvasStore.strokes.filter((s) => s.id !== strokeId);
-      if (canvasStore.undoStack.length > 0) {
-        canvasStore.undoStack.pop();
-      }
-      canvasStore.dataVersion++;
-    }
-    canvasStore.editingTextId = null;
-    if (toolsStore.activeTool === 'text') {
-      toolsStore.setTool('select');
-    }
-  }
-
-  // Double-click to edit existing text when text tool is active
-  function startEditText(strokeId: string) {
-    if (!editable.value) return;
-    // Push undo before editing so undo restores previous text state
-    canvasStore.pushUndo();
-    canvasStore.editingTextId = strokeId;
-  }
-
-  function updateModifiers(e: KeyboardEvent) {
-    const ctrlKey = e.ctrlKey || e.metaKey;
-    constrainRatio.value = ctrlKey;
-    centerOut.value = e.shiftKey;
-    snapAngle.value = e.shiftKey;
-  }
-
-  function clearModifiers() {
-    constrainRatio.value = false;
-    centerOut.value = false;
-    snapAngle.value = false;
-  }
-
-  // --- 缩放逻辑 ---
-
-  function computeResizeAnchor(normBounds: { x: number; y: number; w: number; h: number }, handle: string) {
-    const { x, y, w, h } = normBounds;
-    switch (handle) {
-      case 'nw': return { x: x + w, y: y + h };
-      case 'n':  return { x: x + w / 2, y: y + h };
-      case 'ne': return { x: x, y: y + h };
-      case 'e':  return { x: x, y: y + h / 2 };
-      case 'se': return { x: x, y: y };
-      case 's':  return { x: x + w / 2, y: y };
-      case 'sw': return { x: x + w, y: y };
-      case 'w':  return { x: x + w, y: y + h / 2 };
-      case 'line-start': return { x: x + w, y: y + h };
-      case 'line-end':   return { x: x, y: y };
-      default:    return { x: x + w, y: y + h };
-    }
-  }
-
-  function isEdgeHandle(handle: string): boolean {
-    return handle === 'n' || handle === 's' || handle === 'e' || handle === 'w';
-  }
-
-  function startResize(strokeId: string, handle: string, cursor: string, event: MouseEvent | TouchEvent) {
-    if (!editable.value) return;
-    const stroke = canvasStore.strokes.find((s) => s.id === strokeId);
-    if (!stroke) return;
-
-    canvasStore.pushUndo();
-    const norm = getNormalizedStrokeBounds(stroke);
-    resizeOriginal.value = { x: norm.x, y: norm.y, width: norm.width, height: norm.height, type: stroke.type };
-    resizeTargetId.value = strokeId;
-    resizeHandle.value = handle;
-    resizeCursor.value = cursor;
-    isResizing.value = true;
-
-    let clientX: number;
-    let clientY: number;
-    if ('touches' in event) {
-      const touch = (event as TouchEvent).touches[0] || (event as TouchEvent).changedTouches[0];
-      clientX = touch!.clientX;
-      clientY = touch!.clientY;
-      event.preventDefault();
-    } else {
-      clientX = (event as MouseEvent).clientX;
-      clientY = (event as MouseEvent).clientY;
-    }
-
-    const pt = pointerDown(clientX, clientY);
-    startPoint.value = pt;
-    currentPoint.value = pt;
-
-    window.addEventListener('mousemove', handleResizeMove);
-    window.addEventListener('mouseup', handleResizeEnd);
-    window.addEventListener('touchmove', handleResizeTouchMove, { passive: false });
-    window.addEventListener('touchend', handleResizeTouchEnd);
-  }
-
-  function handleResizeMove(event: MouseEvent) {
-    handleResizePointerMove(event.clientX, event.clientY);
-  }
-
-  function handleResizeTouchMove(event: TouchEvent) {
-    if (event.touches.length !== 1) return;
-    event.preventDefault();
-    const touch = event.touches[0]!;
-    handleResizePointerMove(touch.clientX, touch.clientY);
-  }
-
-  function handleResizePointerMove(clientX: number, clientY: number) {
-    if (!isResizing.value || !resizeOriginal.value || !resizeTargetId.value) return;
-
-    const pt = pointerDown(clientX, clientY);
-    currentPoint.value = pt;
-
-    const orig = resizeOriginal.value;
-    const origCenterX = orig.x + orig.width / 2;
-    const origCenterY = orig.y + orig.height / 2;
-
-    let newBounds: { x: number; y: number; width: number; height: number };
-
-    if (centerOut.value && isEdgeHandle(resizeHandle.value)) {
-      const { x, y, width: w, height: h } = orig;
-      switch (resizeHandle.value) {
-        case 'n': {
-          const halfH = Math.abs(pt.y - origCenterY);
-          newBounds = { x, y: origCenterY - halfH, width: w, height: halfH * 2 };
-          break;
-        }
-        case 's': {
-          const halfH = Math.abs(pt.y - origCenterY);
-          newBounds = { x, y: origCenterY - halfH, width: w, height: halfH * 2 };
-          break;
-        }
-        case 'e': {
-          const halfW = Math.abs(pt.x - origCenterX);
-          newBounds = { x: origCenterX - halfW, y, width: halfW * 2, height: h };
-          break;
-        }
-        case 'w': {
-          const halfW = Math.abs(pt.x - origCenterX);
-          newBounds = { x: origCenterX - halfW, y, width: halfW * 2, height: h };
-          break;
-        }
-        default:
-          newBounds = { x, y, width: w, height: h };
-      }
-      canvasStore.updateStroke(resizeTargetId.value, newBounds);
-      return;
-    }
-
-    if (centerOut.value) {
-      newBounds = applyModifiers(orig.type, origCenterX, origCenterY, pt.x, pt.y);
-      canvasStore.updateStroke(resizeTargetId.value, newBounds);
-      return;
-    }
-
-    if (isEdgeHandle(resizeHandle.value)) {
-      const { x, y, width: w, height: h } = orig;
-      switch (resizeHandle.value) {
-        case 'n': {
-          const bottom = y + h;
-          newBounds = { x, y: Math.min(pt.y, bottom), width: w, height: Math.abs(pt.y - bottom) };
-          break;
-        }
-        case 's': {
-          newBounds = { x, y, width: w, height: Math.abs(pt.y - y) };
-          break;
-        }
-        case 'e': {
-          newBounds = { x, y, width: Math.abs(pt.x - x), height: h };
-          break;
-        }
-        case 'w': {
-          const right = x + w;
-          newBounds = { x: Math.min(pt.x, right), y, width: Math.abs(pt.x - right), height: h };
-          break;
-        }
-        default:
-          newBounds = { x, y, width: w, height: h };
-      }
-    } else {
-      const anchor = computeResizeAnchor({ x: orig.x, y: orig.y, w: orig.width, h: orig.height }, resizeHandle.value);
-      newBounds = applyModifiers(orig.type, anchor.x, anchor.y, pt.x, pt.y);
-    }
-
-    // For text strokes, only x and width are resizable (height is always auto)
-    if (resizeOriginal.value?.type === 'text') {
-      if (newBounds.width < 1) newBounds.width = 1;
-      canvasStore.updateStroke(resizeTargetId.value, {
-        x: newBounds.x,
-        width: newBounds.width,
-        textAutoWidth: false,
-      });
-      return;
-    }
-
-    canvasStore.updateStroke(resizeTargetId.value, newBounds);
-  }
-
-  function handleResizeEnd() {
-    finishResize();
-  }
-
-  function handleResizeTouchEnd(event: TouchEvent) {
-    // Only finish when all touches are released
-    if (event.touches.length === 0) {
-      finishResize();
-    }
-  }
-
-  function finishResize() {
-    stopResize();
-    canvasStore.dataVersion++;
-  }
-
-  function stopResize() {
-    isResizing.value = false;
-    resizeTargetId.value = null;
-    resizeHandle.value = '';
+  function release() {
+    const owner = capture;
+    capture = null;
+    gesture = null;
+    active = null;
+    pinch = null;
+    pendingMove = null;
+    if (frame) cancelAnimationFrame(frame);
+    frame = 0;
+    const ids = [...pointers.keys()];
+    pointers.clear();
+    for (const id of ids) if (owner?.hasPointerCapture(id)) owner.releasePointerCapture(id);
+    previewStroke.value = resized.value = translation.value = null;
     resizeCursor.value = '';
-    resizeOriginal.value = null;
-    window.removeEventListener('mousemove', handleResizeMove);
-    window.removeEventListener('mouseup', handleResizeEnd);
-    window.removeEventListener('touchmove', handleResizeTouchMove);
-    window.removeEventListener('touchend', handleResizeTouchEnd);
+    canvas.isSelecting = false;
+    canvas.selectionBox = null;
   }
-
-  function getNormalizedStrokeBounds(stroke: { x: number; y: number; width: number; height: number; type: string }) {
-    const { type } = stroke;
-    if (type === 'line' || type === 'triangle' || type === 'star') {
-      const { x, y, width, height } = stroke;
-      return {
-        x: width >= 0 ? x : x + width,
-        y: height >= 0 ? y : y + height,
-        width: Math.abs(width),
-        height: Math.abs(height),
-      };
+  function track(e: PointerEvent) {
+    capture = wrapper.value!.parentElement!;
+    pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    // Programmatic events have no native pointer to capture.
+    if (e.isTrusted) capture.setPointerCapture(e.pointerId);
+    capture.focus({ preventScroll: true });
+  }
+  function commitText() {
+    const id = canvas.editingTextId;
+    if (!id) return;
+    const el = wrapper.value?.querySelector<HTMLElement>('[contenteditable]:not([contenteditable="false"])');
+    const stroke = draft.value ?? canvas.strokes.find((s) => s.id === id);
+    const text = el?.innerText ?? stroke?.text ?? '';
+    const isNew = !!draft.value;
+    canvas.editingTextId = null;
+    draft.value = null;
+    if (!stroke) return;
+    if (!text.trim()) {
+      if (!isNew) {
+        canvas.selectStroke(id);
+        canvas.deleteSelectedStrokes();
+      }
+    } else if (isNew || text !== stroke.text) {
+      const dimensions = el
+        ? { width: stroke.textAutoWidth ? el.offsetWidth : stroke.width, height: el.offsetHeight }
+        : {};
+      if (isNew) canvas.addStroke({ ...stroke, ...dimensions, text });
+      else canvas.updateStroke(id, { text, ...dimensions });
     }
-    return { x: stroke.x, y: stroke.y, width: stroke.width, height: stroke.height };
   }
-
+  function cancelText() {
+    canvas.editingTextId = null;
+    draft.value = null;
+  }
+  function editText(stroke: Stroke) {
+    if (!editable.value) return;
+    commitText();
+    canvas.hoveredTextId = null;
+    canvas.editingTextId = stroke.id;
+  }
+  function startResize(id: string, handle: string, cursor: string, e: PointerEvent) {
+    if (!editable.value || active !== null || e.button !== 0) return;
+    const stroke = canvas.strokes.find((s) => s.id === id);
+    if (!stroke) return;
+    track(e);
+    active = e.pointerId;
+    gesture = { kind: 'resize', stroke, handle, box: canvas.getStrokeDisplayBounds(stroke), start: point(e) };
+    resizeCursor.value = cursor;
+  }
+  function pinchMetrics() {
+    const [a, b] = Array.from(pointers.values()) as [Point, Point];
+    return {
+      center: viewportPoint((a.x + b.x) / 2, (a.y + b.y) / 2),
+      distance: Math.max(1, Math.hypot(a.x - b.x, a.y - b.y)),
+    };
+  }
+  function down(e: PointerEvent) {
+    if (
+      (e.target as Element).closest(
+        'button,input,.editing[data-text-id],.canvas-toolbar,.zoom-control,.text-format-control',
+      )
+    )
+      return;
+    const tool = tools.activeTool;
+    if (e.button !== 0 && !(editable.value && tool === 'zoom' && e.button === 2)) return;
+    if (active !== null) {
+      if (e.pointerType === 'touch' && !pinch && (tool === 'zoom' || !editable.value)) {
+        track(e);
+        const { distance, center } = pinchMetrics();
+        pinch = {
+          distance,
+          zoom: canvas.zoomLevel,
+          anchor: {
+            x: (center.x - canvas.panX) / canvas.zoomLevel,
+            y: (center.y - canvas.panY) / canvas.zoomLevel,
+          },
+        };
+        gesture = null;
+      }
+      return;
+    }
+    const start = point(e);
+    commitText();
+    track(e);
+    active = e.pointerId;
+    if (!editable.value || tool === 'pan')
+      gesture = {
+        kind: 'pan',
+        screen: { x: e.clientX, y: e.clientY },
+        pan: { x: canvas.panX, y: canvas.panY },
+      };
+    else if (tool === 'zoom') {
+      if (e.pointerType !== 'touch') {
+        const center = viewportPoint(e.clientX, e.clientY);
+        canvas.zoomAt(center.x, center.y, e.button === 2 ? 0.8 : 1.25);
+      }
+    } else if (tool === 'select') {
+      const hit = canvas.hitAt(start);
+      gesture = { kind: hit && canvas.isSelected(hit.id) ? 'move' : 'select', start };
+    } else if (tool === 'text') {
+      gesture = { kind: 'text', start };
+    } else {
+      const stroke = canvas.buildStroke(tool, start.x, start.y, 0, 0, tool === 'pencil' ? [start] : []);
+      gesture = { kind: 'draw', start, stroke };
+      previewStroke.value = { ...stroke };
+    }
+  }
+  function appendPoint(stroke: Stroke, p: Point) {
+    const x = Math.round(p.x),
+      y = Math.round(p.y);
+    const last = stroke.points.at(-1);
+    if (last?.x === x && last.y === y) return;
+    stroke.points.push({ x, y });
+    const right = Math.max(stroke.x + stroke.width, x),
+      bottom = Math.max(stroke.y + stroke.height, y);
+    stroke.x = Math.min(x, stroke.x);
+    stroke.y = Math.min(y, stroke.y);
+    stroke.width = right - stroke.x;
+    stroke.height = bottom - stroke.y;
+  }
+  function update(e: PointerEvent, end: Point) {
+    if (!gesture) return;
+    if (gesture.kind === 'pan') {
+      canvas.setPan(gesture.pan.x + e.clientX - gesture.screen.x, gesture.pan.y + e.clientY - gesture.screen.y);
+      return;
+    }
+    const { start } = gesture;
+    const dx = Math.round(end.x - start.x),
+      dy = Math.round(end.y - start.y);
+    switch (gesture.kind) {
+      case 'draw': {
+        const { stroke } = gesture;
+        if (stroke.type === 'pencil') appendPoint(stroke, end);
+        else Object.assign(stroke, drawBounds(stroke.type, start, end, e));
+        previewStroke.value = { ...stroke };
+        break;
+      }
+      case 'resize':
+        resized.value = dx || dy ? resizeStroke(gesture.stroke, gesture.box, gesture.handle, dx, dy, e) : null;
+        break;
+      case 'move':
+        translation.value = dx || dy ? { x: dx, y: dy } : null;
+        break;
+      case 'select':
+        canvas.isSelecting = true;
+        canvas.selectionBox = {
+          x: Math.min(start.x, end.x),
+          y: Math.min(start.y, end.y),
+          width: Math.abs(end.x - start.x),
+          height: Math.abs(end.y - start.y),
+        };
+        break;
+    }
+  }
+  function move(e: PointerEvent) {
+    if (pointers.has(e.pointerId)) pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (pinch) {
+      if (!pointers.has(e.pointerId)) return;
+      const { distance, center } = pinchMetrics();
+      canvas.continuousZoomAt(center.x, center.y, (pinch.zoom * distance) / pinch.distance);
+      canvas.setPan(center.x - pinch.anchor.x * canvas.zoomLevel, center.y - pinch.anchor.y * canvas.zoomLevel);
+      return;
+    }
+    if (active === null) {
+      if (editable.value && tools.activeTool === 'text' && !canvas.editingTextId) {
+        const hit = canvas.hitAt(point(e));
+        canvas.hoveredTextId = hit?.type === 'text' ? hit.id : null;
+      }
+      return;
+    }
+    if (active !== e.pointerId || !gesture) return;
+    // Save the position before a layout change (such as hiding the toolbar) can
+    // move the canvas underneath the pointer.
+    const position = point(e);
+    pendingMove = { event: e, position };
+    if (gesture.kind === 'draw' && gesture.stroke.type === 'pencil') {
+      for (const sample of e.getCoalescedEvents?.() ?? []) appendPoint(gesture.stroke, point(sample));
+      appendPoint(gesture.stroke, position);
+    }
+    if (!frame)
+      frame = requestAnimationFrame(() => {
+        frame = 0;
+        if (pendingMove) update(pendingMove.event, pendingMove.position);
+        pendingMove = null;
+      });
+  }
+  function commitTransform() {
+    if (resized.value) {
+      const changed = resized.value;
+      if (gesture?.kind === 'resize') {
+        const old = gesture.stroke;
+        if (
+          old.x === changed.x &&
+          old.y === changed.y &&
+          old.width === changed.width &&
+          old.height === changed.height &&
+          old.textAutoWidth === changed.textAutoWidth &&
+          old.points.every((p, i) => p.x === changed.points[i]?.x && p.y === changed.points[i]?.y)
+        )
+          return;
+      }
+      canvas.replaceStrokes(new Map([[changed.id, changed]]));
+    } else if (translation.value) {
+      const { x, y } = translation.value;
+      const changes = new Map<string, Stroke>();
+      for (const s of canvas.selectedStrokes)
+        changes.set(s.id, {
+          ...s,
+          x: s.x + x,
+          y: s.y + y,
+          points: s.points.map((p) => ({ x: p.x + x, y: p.y + y })),
+        });
+      canvas.replaceStrokes(changes);
+    }
+  }
+  function up(e: PointerEvent) {
+    if (!pointers.has(e.pointerId)) return;
+    if (pinch || !gesture) {
+      release();
+      return;
+    }
+    if (e.pointerId !== active) return;
+    const end = point(e);
+    update(e, end);
+    const current = gesture;
+    if (current.kind === 'move' || current.kind === 'resize') commitTransform();
+    else if (current.kind === 'select') {
+      const box = canvas.selectionBox!;
+      if (Math.hypot(box.width, box.height) * canvas.zoomLevel < 3)
+        canvas.selectStroke(canvas.hitAt(end)?.id ?? null);
+      else
+        canvas.selectStrokes(
+          canvas.strokes
+            .filter((s) => {
+              const b = canvas.getStrokeDisplayBounds(s);
+              return (
+                b.x >= box.x &&
+                b.y >= box.y &&
+                b.x + b.width <= box.x + box.width &&
+                b.y + b.height <= box.y + box.height
+              );
+            })
+            .map((s) => s.id),
+        );
+    } else if (current.kind === 'draw') {
+      const { stroke } = current;
+      if (stroke.type === 'pencil') canvas.addStroke(stroke);
+      else if (Math.max(Math.abs(stroke.width), Math.abs(stroke.height)) >= 3) {
+        canvas.addStroke(stroke);
+        tools.setTool('select');
+      }
+    } else if (current.kind === 'text') {
+      const hit = canvas.hitAt(current.start);
+      if (hit?.type === 'text') editText(hit);
+      else {
+        draft.value = canvas.buildStroke('text', current.start.x, current.start.y, 0, 0, []);
+        canvas.editingTextId = draft.value.id;
+      }
+    }
+    if (e.pointerType === 'touch' && (current.kind === 'select' || current.kind === 'move')) {
+      const hit = canvas.hitAt(end);
+      if (
+        hit?.type === 'text' &&
+        Math.hypot(end.x - current.start.x, end.y - current.start.y) * canvas.zoomLevel < 3
+      ) {
+        if (lastTextTap?.id === hit.id && e.timeStamp - lastTextTap.time < 400) {
+          editText(hit);
+          lastTextTap = null;
+        } else lastTextTap = { id: hit.id, time: e.timeStamp };
+      } else lastTextTap = null;
+    }
+    release();
+  }
+  function cancelPointer(e: PointerEvent) {
+    if (pointers.has(e.pointerId)) release();
+  }
+  function doubleClick(e: MouseEvent) {
+    if ((e.target as Element).closest('.editing[data-text-id]')) return;
+    if (editable.value && tools.activeTool === 'select') {
+      const hit = canvas.hitAt(point(e));
+      if (hit?.type === 'text') editText(hit);
+    }
+  }
+  function moveTransform(id: string) {
+    const delta = translation.value;
+    return delta && canvas.isSelected(id) ? `translate(${delta.x} ${delta.y})` : undefined;
+  }
+  watch(
+    () => canvas.documentVersion,
+    () => {
+      release();
+      cancelText();
+      lastTextTap = null;
+    },
+    { flush: 'sync' },
+  );
+  watch(
+    () => tools.activeTool,
+    () => {
+      release();
+      commitText();
+      canvas.hoveredTextId = null;
+    },
+    { flush: 'sync' },
+  );
   watch(editable, (canEdit) => {
-    handlePanEnd();
-    if (canEdit) return;
-
-    saveCurrentTextEdit();
-    // Moves and resizes already changed the strokes. Publish their last position.
-    if (isResizing.value) finishResize();
-    if (isMoving.value) canvasStore.dataVersion++;
-    isMoving.value = false;
-    moveStartPositions.value.clear();
-    isDrawing.value = false;
-    pencilPoints.value = [];
-    textClickPending.value = false;
-    clearModifiers();
-    canvasStore.isSelecting = false;
-    canvasStore.selectionBox = null;
-    canvasStore.hoveredTextId = null;
-    canvasStore.clearSelection();
-    canvasStore.hideColorPalette();
+    if (!canEdit) {
+      if (pendingMove) update(pendingMove.event, pendingMove.position);
+      commitTransform();
+      commitText();
+      canvas.clearSelection();
+      canvas.hideColorPalette();
+      canvas.hoveredTextId = null;
+    }
+    release();
   });
-
-  onScopeDispose(() => {
-    handlePanEnd();
-    stopResize();
-  });
-
+  onScopeDispose(release);
   return {
-    isDrawing,
-    previewStroke,
-    onMouseDown,
-    onMouseMove,
-    onMouseUp,
-    onTouchStart,
-    onTouchMove,
-    onTouchEnd,
-    getSVGPoint,
-    updateModifiers,
-    clearModifiers,
-    isResizing,
-    resizeCursor,
+    down,
+    move,
+    up,
+    release,
+    cancelPointer,
+    doubleClick,
     startResize,
-    commitTextEdit,
-    cancelTextEdit,
-    startEditText,
-    saveCurrentTextEdit,
-    setTextContentGetter,
+    previewStroke,
+    resizeCursor,
+    resized,
+    displayed,
+    moveTransform,
+    commitText,
+    cancelText,
   };
 }

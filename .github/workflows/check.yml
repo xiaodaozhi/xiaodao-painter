@@ -18,11 +18,16 @@ jobs:
       - run: npm run lint:check
       - run: npm run build
       - run: npm run build:demo
-      - run: npx playwright-core install --with-deps chromium firefox webkit
-      - run: npm test
-      - run: node --test tests/painter.test.mjs
+      - name: Check Chrome and npm package consumers
+        run: npm test
         env:
-          PAINTER_BROWSER: firefox
-      - run: node --test tests/painter.test.mjs
-        env:
-          PAINTER_BROWSER: webkit
+          PAINTER_BROWSER: chrome
+      - name: Check Firefox and WebKit
+        run: |
+          version=$(node -p "require('playwright-core/package.json').version")
+          for browser in firefox webkit; do
+            docker run --rm --init --user pwuser --shm-size=1g \
+              --volume "$GITHUB_WORKSPACE:/project:ro" --workdir /project \
+              --env "PAINTER_BROWSER=$browser" "mcr.microsoft.com/playwright:v${version}-noble" \
+              node --test tests/painter.test.mjs
+          done

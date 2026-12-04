@@ -305,6 +305,30 @@ check('read-only pan, zoom and cancellation', { model: doc(rect('A')) }, async (
   assert.equal(await p.evaluate(() => window.host.updates[0]), 0);
 });
 
+check('zoom percentage matches the controls and the fit icon is centered', {}, async (p) => {
+  await tool(p, 'Zoom');
+  const zoomIn = p.getByTitle('Zoom In');
+  const percent = p.locator('.zoom-percent');
+  const fit = p.getByRole('button', { name: 'Fit to view' });
+  const appearance = (button) => button.evaluate((el) => {
+    const { color, backgroundColor, borderTopWidth, height } = getComputedStyle(el);
+    return { color, backgroundColor, borderTopWidth, height };
+  });
+  assert.deepEqual(await appearance(percent), await appearance(zoomIn));
+
+  const icon = await fit.locator('svg').boundingBox();
+  const plus = await zoomIn.locator('svg').boundingBox();
+  const button = await fit.boundingBox();
+  assert.deepEqual([icon.width, icon.height], [plus.width, plus.height]);
+  assert.equal(icon.x + icon.width / 2, button.x + button.width / 2);
+  assert.equal(icon.y + icon.height / 2, button.y + button.height / 2);
+
+  await fit.press('Enter');
+  assert.notEqual(await percent.innerText(), '100%');
+  await percent.press('Enter');
+  assert.equal(await percent.innerText(), '100%');
+});
+
 check(
   'nested point edits, detached snapshots and draft disposal on document change',
   {

@@ -390,11 +390,23 @@ onUnmounted(() => {
           />
         </svg>
       </button>
-      <button type="button" class="zoom-percent" :title="t('zoom.reset')" @click="resetView(false)">
+      <button type="button" class="zoom-btn zoom-percent" :title="t('zoom.reset')" @click="resetView(false)">
         {{ canvasStore.getZoomPercent() }}%
       </button>
       <button v-if="isZoomActive" type="button" class="zoom-btn" :title="t('zoom.fit')" @click="resetView(true)">
-        ⛶
+        <svg
+          aria-hidden="true"
+          width="16"
+          height="16"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="2"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+        >
+          <path d="M9 4H4v5 M15 4h5v5 M20 15v5h-5 M9 20H4v-5" />
+        </svg>
       </button>
       <button
         v-if="isZoomActive"
@@ -720,8 +732,11 @@ onUnmounted(() => {
 }
 
 .zoom-percent {
-  min-width: 40px;
-  text-align: center;
+  width: auto;
+  min-width: 48px;
+  padding: 0 4px;
+  font: inherit;
+  font-variant-numeric: tabular-nums;
   user-select: none;
 }
 
